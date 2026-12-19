@@ -63,10 +63,14 @@ class LedManager:
             self._strip = None
             return False
 
-    def set_state(self, state: State) -> None:
+    def set_state(self, state: State, on_backup_drive: bool = False) -> None:
         if self._strip is None:
             return
-        color = self.config.led_state_colors.get(state.name, (0, 0, 0))
+        colors = self.config.led_state_colors
+        if state == State.RECORDING and on_backup_drive and "RECORDING_BACKUP" in colors:
+            color = colors["RECORDING_BACKUP"]
+        else:
+            color = colors.get(state.name, (0, 0, 0))
         self._set_pixel(STATE_PIXEL_INDEX, color)
 
     def set_thermal_zone(self, zone: str) -> None:

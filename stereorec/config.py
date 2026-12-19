@@ -97,6 +97,9 @@ class Config:
             "BOOTING": (0, 0, 60),
             "IDLE": (0, 60, 0),
             "RECORDING": (60, 0, 0),
+            # Recording, but on a backup drive (not the drive this session
+            # started recording on). Kept clearly redder than ERROR's purple.
+            "RECORDING_BACKUP": (60, 0, 20),
             "RECOVERING": (60, 60, 0),
             "ERROR": (60, 0, 60),
             "SHUTDOWN": (0, 0, 0),

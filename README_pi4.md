@@ -345,7 +345,8 @@ systemd service — see [Installation](#installation-raspberry-pi-4-raspberry-pi
 sudo /opt/stereorec/venv/bin/python -m stereorec
 ```
 Confirm pixel 0 follows the state machine live — blue during `BOOTING`, green in `IDLE`, red
-once `RECORDING` starts, yellow if forced into `RECOVERING` (e.g. pull the USB) — and, if
+once `RECORDING` starts, raspberry (purple-red) when recording on a backup drive after a
+failover, yellow if forced into `RECOVERING` (e.g. pull the USB) — and, if
 `led_count >= 2`, pixel 1 reflects the thermal zone (off/amber/red — see
 [Thermal protection](#thermal-protection)). Both should go dark within `TimeoutStopSec` of
 Ctrl-C/`SIGTERM` (the graceful shutdown blanks the strip while the Pi still has power).
@@ -995,6 +996,10 @@ backup   STEREOREC/20260530_213100/video_2.ts
 The log follows the active drive. The log on each drive covers the time that drive was in use,
 plus the RAM fallback log from before it was first used.
 
+**Seeing it on the LED.** While recording on a backup drive, the state LED shows raspberry
+(purple-red) instead of the usual red. It goes back to red once recording returns to the drive
+the session started on.
+
 **Cost of a switch.** A switch is a normal stop and resume: the current file is finalized and
 the camera reopens, so expect a gap of a few seconds, the same as unplugging a single drive.
 
@@ -1192,7 +1197,7 @@ overrides in this order (later wins):
 | `led_count` | `2` | Pixel 0 = state, pixel 1 = thermal zone (thermal indicator needs `>= 2`). |
 | `led_brightness` | `0.2` | 0–1 brightness scale. |
 | `led_pixel_order` | `"GRB"` | Matches the wiring test's `led_test.py`. |
-| `led_state_colors` | see `config.py` | `{state_name: (r,g,b)}` — defaults: `BOOTING` blue, `IDLE` green, `RECORDING` red, `RECOVERING` yellow, `ERROR` magenta, `SHUTDOWN` off. |
+| `led_state_colors` | see `config.py` | `{state_name: (r,g,b)}` — defaults: `BOOTING` blue, `IDLE` green, `RECORDING` red, `RECORDING_BACKUP` raspberry `(60,0,20)`, `RECOVERING` yellow, `ERROR` magenta, `SHUTDOWN` off. `RECORDING_BACKUP` shows while recording on a drive other than the one this session first recorded to, i.e. after a [failover](#backup-drive-failover); it's back to plain red once recording returns to that drive. Overriding this field replaces the whole map, so include `RECORDING_BACKUP` too (if it's missing, backup recording shows plain `RECORDING` red). |
 | `led_thermal_colors` | see `config.py` | `{"normal"/"warning"/"danger": (r,g,b)}` — defaults: off / amber / red. |
 | `led_update_color` | `(0,60,60)` cyan | Pixel 0 color shown by `tools/check_for_update.py` while an update is in progress — see [Auto-updating over Ethernet](#auto-updating-over-ethernet). |
 

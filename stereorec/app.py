@@ -64,6 +64,9 @@ class RecorderApp:
         # Drives whose session dir couldn't be created: label -> mount path. Skipped
         # until that drive is removed or remounted, instead of retrying every tick.
         self._unusable_drives: Dict[str, str] = {}
+        # The drive this session first recorded to. Recording anywhere else shows
+        # the RECORDING_BACKUP LED color, so a failover is visible at a glance.
+        self._primary_drive: Optional[str] = None
 
         self._low_space_warned = False
         self._restart_attempts = 0
@@ -283,6 +286,14 @@ class RecorderApp:
 
         if self.recorder.start(self.session_dir, self.state_manager):
             self._restart_attempts = 0
+            if self._primary_drive is None:
+                self._primary_drive = self._active_label
+            elif self._active_label != self._primary_drive:
+                logger.warning(
+                    "Recording on backup drive %s (primary %s unavailable)",
+                    self._active_label,
+                    self._primary_drive,
+                )
             self._set_state(State.RECORDING)
         else:
             self._register_restart_failure()
@@ -476,7 +487,8 @@ class RecorderApp:
         self._state = new_state
         if self.state_manager is not None:
             self.state_manager.transition(new_state)
-        self.led_manager.set_state(new_state)
+        on_backup = self._primary_drive is not None and self._active_label != self._primary_drive
+        self.led_manager.set_state(new_state, on_backup_drive=on_backup)
 
     def _shutdown(self) -> None:
         if self._shutdown_done:
