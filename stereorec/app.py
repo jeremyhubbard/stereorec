@@ -16,7 +16,7 @@ import os
 import signal
 import threading
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 from stereorec import logging_setup, sd_notify
 from stereorec.camera_manager import CameraManager
@@ -52,10 +52,19 @@ class RecorderApp:
 
         self._state = State.BOOTING
         self.session_id: Optional[str] = None
+        # The drive the session is currently using (primary or backup). session_dir
+        # and state_manager are set exactly when a drive is active.
         self.session_dir: Optional[str] = None
         self.state_manager: Optional[StateManager] = None
+        self._active_label: Optional[str] = None
+        self._active_mount: Optional[str] = None
+        # One StateManager per drive used this session, kept across removals so a
+        # reinserted drive's state.json keeps listing the files already on it.
+        self._drive_state_managers: Dict[str, StateManager] = {}
+        # Drives whose session dir couldn't be created: label -> mount path. Skipped
+        # until that drive is removed or remounted, instead of retrying every tick.
+        self._unusable_drives: Dict[str, str] = {}
 
-        self._usb_was_present = False
         self._low_space_warned = False
         self._restart_attempts = 0
         self._last_recovery_attempt = 0.0
@@ -208,7 +217,10 @@ class RecorderApp:
         """
         temp = read_cpu_temp_c()
         throttled = read_throttled_flags()
-        free_mb = free_space_mb(self.session_dir) if self.session_dir else None
+        try:
+            free_mb = free_space_mb(self.session_dir) if self.session_dir else None
+        except OSError:  # the drive may be the thing that just failed
+            free_mb = None
         return "cpu_temp={} throttled={} free_mb={}".format(
             f"{temp:.1f}C" if temp is not None else "unknown",
             throttled if throttled else "unknown",
@@ -216,40 +228,21 @@ class RecorderApp:
         )
 
     def _drive_state(self) -> None:
-        usb_present = self.usb_manager.is_present
-        if usb_present and not self._usb_was_present:
-            self._on_usb_mounted()
-        elif not usb_present and self._usb_was_present:
-            self._on_usb_removed()
-        self._usb_was_present = usb_present
+        has_room = self._update_active_drive(self.usb_manager.mounts())
 
         if not self._want_record:
             self._ensure_stopped()
             self._set_state(State.IDLE)
             return
 
-        if not usb_present:
+        if self.session_dir is None:
+            # No drive present (or none whose session dir could be created).
             self._ensure_stopped()
             self._set_state(State.RECOVERING)
             return
 
-        if self.session_dir is None:
-            self._set_state(State.RECOVERING)
-            return
-
-        free_mb = free_space_mb(self.session_dir)
-        if free_mb < self.config.low_space_warn_mb:
-            if not self._low_space_warned:
-                logger.warning(
-                    "LOW_SPACE: %.0f MB free (warn threshold %d MB)",
-                    free_mb,
-                    self.config.low_space_warn_mb,
-                )
-                self._low_space_warned = True
-        else:
-            self._low_space_warned = False
-
-        if free_mb < self.config.min_free_mb:
+        if not has_room:
+            # Every present drive is below min_free_mb.
             self._ensure_stopped()
             self._set_state(State.IDLE)
             return
@@ -310,28 +303,136 @@ class RecorderApp:
         if self.camera_manager.picam2 is not None:
             self.camera_manager.close()
 
-    # -- USB session lifecycle --------------------------------------------
+    # -- USB drives: primary/backup failover -------------------------------
 
-    def _on_usb_mounted(self) -> None:
-        logger.info("USB present at %s", self.usb_manager.mount_path)
-        if self.session_dir is None:
+    def _update_active_drive(self, mounts: Dict[str, str]) -> bool:
+        """Keep the session on a usable drive, failing over between primary and backup.
+
+        ``mounts`` maps drive id -> mount path in priority order: drives with the
+        configured labels first, then (if use_any_usb_drive) other USB drives by
+        port. A drive id is its label, or e.g. "USB@2-1:<uuid>" for other drives.
+
+        Policy:
+        * Prefer drives in priority order. A drive is usable when it's mounted,
+          writable, and has at least min_free_mb free.
+        * Never interrupt a healthy recording just to change drives: if the
+          primary comes back while recording on the backup, recording stays on
+          the backup until it stops for some other reason.
+        * If the active drive disappears or drops below min_free_mb, finalize
+          the current file and continue on the next usable drive, in a new file.
+
+        Returns False when drives are present but every one is below min_free_mb
+        (the caller then stops recording), True otherwise.
+        """
+        # A drive whose session dir couldn't be created is retried once it's
+        # been removed or remounted.
+        for label, mount in list(self._unusable_drives.items()):
+            if mounts.get(label) != mount:
+                del self._unusable_drives[label]
+
+        free: Dict[str, float] = {}
+        for label, mount in mounts.items():
+            if label in self._unusable_drives:
+                continue
             try:
-                root = os.path.join(self.usb_manager.mount_path, SESSION_ROOT_NAME)
-                session_dir = os.path.join(root, self.session_id)
-                ensure_dir(session_dir)
-                self._check_previous_sessions(root, session_dir)
-                state_manager = StateManager(session_dir, self.session_id, os.getpid())
-                state_manager.transition(self._state)
-                self.session_dir = session_dir
-                self.state_manager = state_manager
+                free[label] = free_space_mb(mount)
             except OSError:
-                logger.exception("Failed to set up session directory on USB")
-                return
-        logging_setup.attach_usb_log(self.session_dir)
+                pass  # vanished since the last poll; the next poll will drop it
 
-    def _on_usb_removed(self) -> None:
-        logger.warning("USB removed")
+        active = self._active_label
+        if active is not None and (active not in free or mounts[active] != self._active_mount):
+            logger.warning("Active drive %s is gone or remounted -- stopping recording on it", active)
+            self._ensure_stopped()
+            self._release_active_drive()
+            active = None
+
+        if active is not None:
+            self._warn_low_space(active, free[active])
+
+        min_free = self.config.min_free_mb
+        if active is not None and self.recorder.is_recording and free[active] >= min_free:
+            return True
+
+        labels = list(mounts)  # the poller lists drives in priority order
+        target = next((lbl for lbl in labels if free.get(lbl, -1.0) >= min_free), None)
+        has_room = target is not None
+        if target is None:
+            if active is not None:
+                return False  # stay on it for state.json + logs; the caller stops recording
+            # Nothing has room, but still open a session dir for state.json + logs.
+            target = next((lbl for lbl in labels if lbl in free), None)
+            if target is None:
+                return True  # no drive at all; the caller sees session_dir is None
+
+        if target != active:
+            if active is not None:
+                if free[active] < min_free:
+                    logger.warning(
+                        "LOW_SPACE on drive %s (%.0f MB free, min_free_mb %d) -- "
+                        "failing over to drive %s",
+                        active,
+                        free[active],
+                        min_free,
+                        target,
+                    )
+                else:
+                    logger.info("Drive %s is available again -- switching back from %s", target, active)
+                self._ensure_stopped()
+                # The drive is still attached: leave its state.json saying it's no
+                # longer being recorded to, rather than frozen at RECORDING.
+                self.state_manager.transition(State.IDLE)
+                self._release_active_drive()
+            self._activate_drive(target, mounts[target])
+        return has_room
+
+    def _warn_low_space(self, label: str, free_mb: float) -> None:
+        if free_mb < self.config.low_space_warn_mb:
+            if not self._low_space_warned:
+                logger.warning(
+                    "LOW_SPACE on drive %s: %.0f MB free (warn threshold %d MB)",
+                    label,
+                    free_mb,
+                    self.config.low_space_warn_mb,
+                )
+                self._low_space_warned = True
+        else:
+            self._low_space_warned = False
+
+    def _activate_drive(self, label: str, mount: str) -> bool:
+        root = os.path.join(mount, SESSION_ROOT_NAME)
+        session_dir = os.path.join(root, self.session_id)
+        try:
+            ensure_dir(session_dir)
+        except OSError:
+            logger.exception("Failed to set up session directory on drive %s (%s)", label, mount)
+            self._unusable_drives[label] = mount
+            return False
+
+        state_manager = self._drive_state_managers.get(label)
+        if state_manager is None:
+            self._check_previous_sessions(root, session_dir)
+            state_manager = StateManager(session_dir, self.session_id, os.getpid(), label)
+            self._drive_state_managers[label] = state_manager
+        else:
+            # Same drive as earlier in this session, possibly at a new mount path.
+            state_manager.session_dir = session_dir
+        state_manager.transition(self._state)
+
+        self._active_label = label
+        self._active_mount = mount
+        self.session_dir = session_dir
+        self.state_manager = state_manager
+        self._low_space_warned = False
+        logger.info("Recording drive is now %s at %s", label, mount)
+        logging_setup.attach_usb_log(session_dir)
+        return True
+
+    def _release_active_drive(self) -> None:
         logging_setup.detach_usb_log()
+        self._active_label = None
+        self._active_mount = None
+        self.session_dir = None
+        self.state_manager = None
 
     def _check_previous_sessions(self, root: str, current_session_dir: str) -> None:
         try:
@@ -384,7 +485,10 @@ class RecorderApp:
         logger.info("Shutting down")
         self._ensure_stopped()
         self.led_manager.close()
-        self.usb_manager.stop()
         self.thermal_manager.stop()
-        self._set_state(State.SHUTDOWN)
+        self._set_state(State.SHUTDOWN)  # last state.json write, before unmounting
+        self.usb_manager.stop()
+        if self.state_manager is not None:
+            self._release_active_drive()  # closes the USB log so the drive can unmount
+        self.usb_manager.unmount_owned()
         logging.shutdown()

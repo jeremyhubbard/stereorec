@@ -106,6 +106,7 @@ def main() -> int:
         ffmpeg_bin(), "-y", "-i", args.input,
         "-vf", f"scale={target_width}:{height}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", str(args.crf),
+        "-c:a", "copy",  # keep any microphone track as-is (no-op for video-only files)
         "-fflags", "+genpts", output,
     ]
     print(f"Source: {width}x{height}  ->  corrected: {target_width}x{height}")

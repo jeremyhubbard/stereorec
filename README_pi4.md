@@ -78,6 +78,7 @@ and periodically while recording):
 ```json
 {
   "session_id": "20260530_213100",
+  "drive": "STEREOREC",
   "state": "RECORDING",
   "video_files": ["video.ts"],
   "current_video_file": "video.ts",
@@ -137,7 +138,7 @@ the core invariant that prevents state drift.
 | Thread (name) | Owner | Responsibility | How it talks to the orchestrator |
 |---|---|---|---|
 | main / orchestrator | `app.py` | the single tick loop: drains commands, handles faults, drives state, pets the watchdog | — |
-| `usb-poller` | `usb_manager.py` | polls for the labelled drive every `usb_poll_interval_s` | `on_mounted` / `on_removed` callbacks (the orchestrator reads `is_present` on its own thread to act) |
+| `usb-poller` | `usb_manager.py` | every `usb_poll_interval_s`: finds USB drives, mounts unmounted ones, cleans up dead mounts | publishes a thread-safe, priority-ordered `{drive id: mount_path}` snapshot of writable drives; the orchestrator reads `mounts()` on its own thread and picks the drive |
 | `frame-health` | `camera_manager.py` | a monitor that flags a stall if no frame arrives for `frame_stall_threshold_s` | `set_stall_callback` → sets `_stall_pending` flag |
 | `recorder` | `recorder.py` | the session video write loop | `on_saved` / `on_fault` callbacks → sets `_fault_pending` flag |
 
@@ -169,12 +170,12 @@ conditions. On any fault:
 
 | Fault | Detection | Action |
 |---|---|---|
-| USB removed | poller marks mount gone (write-probe also catches stale mounts) | safe-stop (finalizing the current file), `RECOVERING`, auto-resume into a **new** video file on reinsert |
+| USB removed | poller marks mount gone (write-probe also catches stale mounts) | safe-stop (finalizing the current file); continue on the backup drive in a **new** file if one is configured and present (see [Backup drive failover](#backup-drive-failover)), otherwise `RECOVERING` and auto-resume into a **new** video file on reinsert |
 | Camera stall | frame-health monitor: no frame for `frame_stall_threshold_s` | `CAMERA_STALL`, restart camera pipeline, resume into a new video file |
 | Encoder/recorder fault | recorder loop exception / empty output | `CAMERA_ERROR`, tear down + retry (bounded, then `ERROR` but keeps self-healing) |
 | Process crash / power loss | systemd `Restart=always`; boot reconciliation | start a new session; every already-finalized file stays playable, at most the last one is truncated at the crash point |
 | Process hang | systemd `WatchdogSec` (sd_notify pings stop) | systemd restarts the process; `stereorec-failure-report@.service` also fires (see [Diagnosing watchdog/crash restarts](#diagnosing-watchdogcrash-restarts)) |
-| Low disk space | `shutil.disk_usage` gate vs `min_free_mb` | refuse to start / stop recording (keeping every recorded file), notify `LOW_SPACE`, return to `IDLE` |
+| Low disk space | `shutil.disk_usage` gate vs `min_free_mb` | finalize the current file and fail over to the backup drive if it has room; otherwise refuse to start / stop recording (keeping every recorded file), notify `LOW_SPACE`, return to `IDLE` |
 | Thermal danger zone | CPU temp ≥ `temp_danger_c` (see [Thermal protection](#thermal-protection)) | safely finalize the current file, `RECOVERING`, auto-resume into a new file once cooled below `temp_danger_c - temp_recovery_hysteresis_c` |
 
 ---
@@ -193,6 +194,7 @@ RasPiCam/
 │   ├── usb_manager.py       # labelled-drive detection + hotplug polling
 │   ├── camera_manager.py    # Picamera2 wrapper + frame-health monitor
 │   ├── recorder.py          # continuous session video writer (multi-file-aware)
+│   ├── audio.py             # USB mic detection + ALSA audio muxed into the recording
 │   ├── thermal_manager.py   # CPU temperature monitor (warning/danger zones)
 │   ├── led_manager.py       # NeoPixel status LEDs (state + thermal indicator)
 │   ├── sd_notify.py         # systemd readiness + watchdog pings
@@ -203,7 +205,8 @@ RasPiCam/
 │   ├── check_for_update.py     # git fetch/pull + restart, see Auto-updating over Ethernet
 │   ├── update_button_watcher.py  # optional GPIO button -> on-demand update check
 │   ├── log_failure_report.py   # OnFailure= diagnostics bundle, see Diagnosing watchdog/crash restarts
-│   └── check_service_health.py # periodic "is stereorec still running" check, see same section
+│   ├── check_service_health.py # periodic "is stereorec still running" check, see same section
+│   └── list_usb_drives.py      # lists USB drives + port ids in recording priority order
 ├── systemd/
 │   ├── stereorec.service
 │   ├── stereorec-update.service   # one-shot: runs check_for_update.py
@@ -367,7 +370,10 @@ sudo cp /opt/stereorec/config.example.json /opt/stereorec/config.json   # then e
 sudo python3 -m venv --system-site-packages /opt/stereorec/venv
 sudo /opt/stereorec/venv/bin/pip install -r requirements.txt
 
-# 4) Label the USB drive STEREOREC (do this once, ERASES the partition's label only).
+# 4) (Optional) Label the USB drive STEREOREC. Any USB drive works without a label, and
+#    StereoRec mounts it itself (see Auto-mounting the USB and Backup drive failover). A
+#    label makes that drive always the primary, whatever port it's in. Replaces only the
+#    partition's existing label; no data is touched.
 #    For FAT32:   sudo fatlabel /dev/sda1 STEREOREC
 #    For exFAT:   sudo exfatlabel /dev/sda1 STEREOREC
 #    For ext4:    sudo e2label  /dev/sda1 STEREOREC
@@ -435,7 +441,7 @@ Notes for the boot path:
 * **No USB at boot is fine** — the app boots to `IDLE` and resumes on hotplug, so startup
   never depends on the drive being present.
 * **`auto_start: true`** (the default in [`config.py`](stereorec/config.py)) means recording
-  begins automatically once the `STEREOREC` drive is detected.
+  begins automatically once a USB drive is detected.
 
 ### Running manually (development / first run)
 ```bash
@@ -448,7 +454,7 @@ By default the app starts recording **automatically on boot** (`auto_start: true
 config.json) to disable it and stay in `IDLE`.
 
 With auto-start on and no drive yet, the app waits in `RECOVERING` and begins recording the
-moment the `STEREOREC` USB is detected.
+moment a USB drive is detected.
 
 ### Stopping the recorder without powering off the Pi
 To end recording/the app while leaving the Pi itself running:
@@ -843,17 +849,60 @@ hardware path engages. For reference, `2028×1520` 10-bit @ ~50 fps was measured
 **~312 MHz h264 clock and ~20% CPU** — i.e. comfortably on the hardware encoder.
 
 ### Auto-mounting the USB
-The app finds the drive by label under `/media/*`, `/mnt`, `/run/media/*`, or via
-`/dev/disk/by-label/STEREOREC` + `/proc/mounts`. On desktop Raspberry Pi OS, udisks
-auto-mounts to `/media/pi/STEREOREC`. For headless setups, either rely on udisks or add an
-`/etc/fstab` entry:
+**No setup is needed.** StereoRec mounts USB drives itself (`auto_mount_usb`, on by
+default). It runs as root, so it can. Any USB storage drive that nothing else has mounted is
+mounted at `/media/stereorec/<port>` (for example `/media/stereorec/2-1`) and unmounted
+cleanly when the service stops. A pulled drive's dead mount is cleaned up automatically, so
+the drive can be plugged back in. It never mounts the SD card, or the USB disk the OS boots
+from.
+
+Supported filesystems: exFAT, FAT32 (`vfat`), ext2/3/4, and NTFS (through the kernel's `ntfs3`
+driver). On a disk with several partitions, the largest supported one is used. A drive that
+fails to mount is logged once and not retried until it's unplugged.
+
+**ext4 protection.** For ext2/3/4 drives that StereoRec mounts itself:
+* **Mounted with `errors=remount-ro`.** If the kernel finds a filesystem error while
+  recording, the drive stops accepting writes instead of carrying on into a damaged
+  filesystem. The write check notices within one poll and recording fails over to the next
+  drive. The drive isn't remounted until it's unplugged and plugged back in.
+* **Checked with `e2fsck -p` only when it needs it.** A drive that was unmounted cleanly, or
+  simply yanked, mounts immediately: the kernel replays the journal by itself. Only a drive
+  whose filesystem is flagged with errors gets checked first. `dumpe2fs -h` reads that flag
+  in under a second.
+  * **No waiting on other drives.** The check runs in the background, so any other drive
+    mounts and records in the meantime. Look for `flagged with filesystem errors -- checking
+    it with e2fsck` in the log.
+  * **Never cut short.** Stopping a repair halfway can leave the filesystem worse off. With
+    only one drive, the LED stays yellow (not recording) until the check finishes. On a video
+    drive that's usually well under a minute. During setup, a yellow LED that won't turn red is
+    the cue to swap in another drive.
+  * **Not mounted if unfixable.** If `e2fsck -p` finds errors it can't fix safely, the drive
+    isn't mounted at all, so footage already on it isn't put at risk. The log names the drive
+    and the command to repair it by hand (`sudo e2fsck -f /dev/sdX1`), which is best done
+    after copying the footage off.
+  * **Turning it off:** set `"fsck_before_mount": false`.
+
+**One-time setup for ext4 drives: turn off periodic checks.** ext4 can be set to force a
+full check every N mounts or every N days. The Pi has no battery-backed clock, so date-based
+checks can fire at random. Recent `mkfs.ext4` turns both off, but drives formatted elsewhere
+may still have them. Run this once per drive (unmounted):
+```bash
+sudo tune2fs -c 0 -i 0 /dev/sdX1
+```
+
+Drives that are already mounted are used where they are. That covers desktop auto-mount
+(`/media/pi/...`) and fstab entries, and StereoRec doesn't check or remount those itself. An
+fstab entry is still a valid alternative if you prefer one; `nofail` matters so a missing
+drive never blocks boot:
 
 ```fstab
 LABEL=STEREOREC  /media/pi/STEREOREC  exfat  defaults,nofail,uid=pi,gid=pi,x-systemd.automount  0  0
 ```
+For an ext4 drive in fstab, use `ext4` with `defaults,nofail,noatime,errors=remount-ro,x-systemd.automount`,
+and set the last field to `2` so the OS checks it at boot.
 
-`nofail` is important so a missing drive never blocks boot — the app handles absence by
-staying in `IDLE`.
+Labelled drives are also found by label under `/media/*`, `/mnt`, `/run/media/*`, or via
+`/dev/disk/by-label/<label>` + `/proc/mounts`.
 
 ### Verifying the USB filesystem
 Check what filesystem is actually on the drive (matters for the FAT32 4 GB limit and the
@@ -880,6 +929,125 @@ sudo fsck.vfat  -n /dev/sda1   # FAT32
 Drop `-n` (add `-y` for ext4/vfat) to actually repair rather than just report. `dmesg | tail`
 after an unclean shutdown or a suspected bad unmount often shows kernel-level filesystem
 errors even before you run `fsck`. Re-run `systemctl start stereorec` once you're done.
+
+### Backup drive failover
+
+Plug in two USB drives and the second one acts as a backup. Recording goes to the primary.
+When the primary is removed, stops accepting writes, or drops below `min_free_mb`, the
+recorder finalizes the current file and carries on on the next drive in a new file. Drives
+are never written at the same time: each piece of footage exists on exactly one drive.
+
+**Which drive is the primary.** Drives are ranked in this order:
+1. A drive labelled `usb_label` (`STEREOREC`), then one labelled `backup_usb_label` if set.
+   Labels are optional, but a labelled drive always outranks an unlabelled one.
+2. Every other USB drive (`use_any_usb_drive`, on by default), ordered by **physical USB
+   port**: ports listed in `usb_port_priority` first, then the rest by port number.
+
+So without labels, the port decides. Pick a port for the primary and one for the backup,
+then pin them. Plug a drive into each and run:
+```bash
+sudo STEREOREC_CONFIG=/opt/stereorec/config.json python3 /opt/stereorec/tools/list_usb_drives.py
+```
+It lists every drive with its `PORT`, in the order the recorder will use them. Put the two
+port ids in config.json:
+```json
+{ "usb_port_priority": ["2-1", "2-2"] }
+```
+A port's id depends on whether the drive is USB 3 or USB 2: the same blue port is `2-1` for a
+USB 3 drive but `1-1.x` for a USB 2 drive. Run the tool with the drives you'll actually use,
+or list both ids.
+
+**Labels instead of ports.** If you'd rather go by drive than by port, label them (same
+commands as Installation step 4) and name the backup in config.json:
+```bash
+sudo exfatlabel /dev/sdb1 STEREOBAK      # or fatlabel / e2label, matching the filesystem
+```
+```json
+{ "usb_label": "STEREOREC", "backup_usb_label": "STEREOBAK" }
+```
+To record **only** to labelled drives and ignore every other USB drive, set
+`"use_any_usb_drive": false`.
+
+> **Any USB drive plugged in can be recorded to** while `use_any_usb_drive` is on. StereoRec
+> never formats or deletes anything; it only adds a `STEREOREC/` folder. Even so, a personal
+> drive left plugged in may end up holding footage.
+
+**How it chooses a drive:**
+* **The highest-ranked drive is preferred.** At every start or restart of recording, the
+  primary is used if it's present, writable, and has at least `min_free_mb` free.
+* **A healthy recording is never interrupted to change drives.** If the primary comes back
+  while recording on the backup, recording stays on the backup. It moves back to the primary
+  the next time recording stops and restarts for any reason (a stall, thermal stop, or the
+  backup filling up).
+* **When no drive has room**, recording stops and the app goes to `IDLE`, as with a single
+  drive. When no drive is present, it waits in `RECOVERING`.
+
+**What lands where.** Each drive gets its own `STEREOREC/<session_id>/` folder with its own
+`state.json` and `logs/`. The `state.json` lists only the files on that drive, and names the
+drive in `drive`: its label, or `<label or USB>@<port>:<filesystem UUID>` (for example
+`USB@2-1:1A2B-3C4D`) for a drive without one of the configured labels. File numbers keep
+counting up across both drives, so the order is
+clear even when a session is split:
+```
+primary  STEREOREC/20260530_213100/video.ts, video_3.ts
+backup   STEREOREC/20260530_213100/video_2.ts
+```
+The log follows the active drive. The log on each drive covers the time that drive was in use,
+plus the RAM fallback log from before it was first used.
+
+**Cost of a switch.** A switch is a normal stop and resume: the current file is finalized and
+the camera reopens, so expect a gap of a few seconds, the same as unplugging a single drive.
+
+**Power.** The Pi 4's USB ports share about 1.2 A. Two flash drives are fine. Two bus-powered
+SSDs or hard drives need a powered USB hub.
+
+The tools that copy their own logs to USB (`check_for_update.py`, `log_failure_report.py`,
+`check_service_health.py`) use a labelled drive if one is mounted, otherwise the first drive
+StereoRec mounted under `/media/stereorec/`.
+
+### USB microphone audio
+
+Plug a USB microphone into the Pi and its audio is recorded into the same `video.ts` as an
+AAC track (`stereorec/audio.py`). Nothing to install: ALSA and ffmpeg are already on the
+system, and the service runs as root, so it can open the device.
+
+* **How it's wired.** The ffmpeg process that already muxes Picamera2's H.264 stream also
+  reads the mic (`-f alsa`). Audio and video therefore land in one file with one wall-clock
+  timebase, and there's no second pipeline to fail or keep in sync. Picamera2's built-in
+  `FfmpegOutput(audio=True)` isn't used: it hard-codes PulseAudio, which a headless systemd
+  service doesn't have.
+* **Detection.** At the start of each recording run, the recorder looks in `/proc/asound` for
+  the first `USB-Audio` card with a capture device and opens it as
+  `plughw:CARD=<id>,DEV=<n>`. No mic means a video-only recording, as before. Set
+  `audio_device` to pin a specific device, or `audio_enabled: false` to turn audio off.
+* **Failure policy: video always wins.** If ffmpeg exits by itself while recording with audio
+  (the mic was unplugged, the device is busy, or the format is unsupported), the recorder
+  raises an `ffmpeg_exited` fault and normal recovery takes over. Audio is then **disabled for
+  the rest of the session**, so the resumed file (`video_2.ts`, ...) is video-only. Restarting
+  the service re-enables it. Look for `Recording audio from ...` / `Disabling audio ...` in
+  `stereorec.log`.
+* **A drive fault doesn't cost audio.** ffmpeg also exits when the recording drive is yanked
+  or goes read-only after a filesystem error. In that case the recorder first checks whether
+  the drive still accepts writes. If it doesn't, it raises a `drive_unwritable` fault instead,
+  and audio stays on for the file on the drive it fails over to.
+* **Stop cost.** With audio on, a stop takes about 2 s longer. ffmpeg's live mic input never
+  reaches end-of-file, so after the video drains, ffmpeg is sent SIGTERM; it still writes a
+  clean file.
+* **Sync.** Both streams are stamped with wall-clock time as ffmpeg receives them. Video
+  arrives after the hardware encoder's latency, so audio may lead slightly. If ball kicks
+  visibly lead or lag the sound, adjust `audio_sync_s` (negative = audio earlier).
+
+Verify it on the Pi:
+
+```bash
+arecord -l                                            # mic should appear as a capture card
+arecord -D plughw:CARD=Device,DEV=0 -f S16_LE -r 48000 -c 1 -d 5 /tmp/t.wav   # 5 s test
+ffprobe -v error -show_entries stream=codec_type,codec_name,sample_rate \
+  /media/pi/STEREOREC/<session>/video.ts              # expect a video AND an audio stream
+```
+
+(`Device` is the card id that `arecord -l` and `/proc/asound/cards` show; it varies by
+microphone.)
 
 ---
 
@@ -947,8 +1115,9 @@ overrides in this order (later wins):
 2. **JSON file** pointed to by `STEREOREC_CONFIG` (see `config.example.json`). Any key that
    matches a dataclass field is applied; unknown keys are ignored. A malformed/unreadable
    file is silently ignored — config can never crash startup.
-3. **Per-field env vars** (string-typed): `STEREOREC_USB_LABEL`, `STEREOREC_LOG_LEVEL`,
-   and the boolean `STEREOREC_AUTOSTART`
+3. **Per-field env vars** (string-typed): `STEREOREC_USB_LABEL`,
+   `STEREOREC_BACKUP_USB_LABEL` (empty turns failover off), `STEREOREC_LOG_LEVEL`,
+   and the booleans `STEREOREC_AUTOSTART`, `STEREOREC_AUDIO` and `STEREOREC_ANY_USB_DRIVE`
    (`1`/`true`/`yes`/`on`).
 
 #### Full field reference (default in parentheses)
@@ -956,7 +1125,13 @@ overrides in this order (later wins):
 **Storage / USB**
 | Field | Default | Purpose |
 |---|---|---|
-| `usb_label` | `"STEREOREC"` | Filesystem label of the target drive. |
+| `usb_label` | `"STEREOREC"` | Filesystem label of the primary drive. |
+| `backup_usb_label` | `null` | Filesystem label of an optional backup drive (e.g. `"STEREOBAK"`), ranked right after `usb_label`. Must differ from `usb_label`. See [Backup drive failover](#backup-drive-failover). |
+| `use_any_usb_drive` | `true` | Also record to USB drives without one of the labels above, ranked after labelled drives by USB port. `false` = labelled drives only. |
+| `auto_mount_usb` | `true` | Mount USB drives that nothing else has mounted (needed on a headless Pi); unmounted on shutdown. |
+| `auto_mount_dir` | `"/media/stereorec"` | Where auto-mounted drives go, one folder per port. Never put this under `/run/stereorec`: systemd deletes that folder when the service stops. |
+| `fsck_before_mount` | `true` | Before auto-mounting an ext2/3/4 drive flagged with filesystem errors, run `e2fsck -p` in the background; skip the drive if errors remain. Unflagged drives mount immediately. See [Auto-mounting the USB](#auto-mounting-the-usb). |
+| `usb_port_priority` | `[]` | USB port ids in priority order, e.g. `["2-1", "2-2"]` (find them with `tools/list_usb_drives.py`). Unlisted ports follow in port-number order. |
 | `mount_roots` | `("/media","/mnt","/run/media")` | Roots scanned to resolve the labelled mount. |
 | `min_free_mb` | `1024` | Refuse to start / stop recording below this free space. |
 | `low_space_warn_mb` | `2048` | Emit `LOW_SPACE` below this free space. |
@@ -981,6 +1156,17 @@ overrides in this order (later wins):
 |---|---|---|
 | `video_container` | `"ts"` | `"ts"` (MPEG-TS, crash-resilient) or `"mp4"` (fragmented MP4 via `-movflags frag_keyframe+empty_moov`, so a crash still leaves a mostly-playable file). |
 | `video_filename_prefix` | `"video"` | Base filename; `<prefix>.<ext>`, then `<prefix>_2.<ext>`, `<prefix>_3.<ext>`, ... on each resume within a session. |
+
+**Audio** (see [USB microphone audio](#usb-microphone-audio))
+| Field | Default | Purpose |
+|---|---|---|
+| `audio_enabled` | `true` | Record a USB microphone's audio into the video file when one is plugged in. With no mic present it's a no-op. Env override: `STEREOREC_AUDIO`. |
+| `audio_device` | `null` | ALSA capture device. `null` = auto-detect the first USB microphone; otherwise used verbatim, e.g. `"plughw:CARD=Device,DEV=0"`. |
+| `audio_samplerate` | `48000` | Capture sample rate (Hz). `plughw` resamples if the mic doesn't support it natively. |
+| `audio_channels` | `1` | Capture channels (most USB mics are mono). |
+| `audio_codec` | `"aac"` | ffmpeg audio encoder. |
+| `audio_bitrate` | `128000` | Audio bitrate (bits/sec). |
+| `audio_sync_s` | `0.0` | Seconds added to audio timestamps (ffmpeg `-itsoffset`). Negative = audio earlier. Tune if sound visibly leads or lags the picture. |
 
 **Health / recovery**
 | Field | Default | Purpose |
@@ -1168,7 +1354,7 @@ Confirm with `ls -ld /var/log/journal` (should not exist) or `journalctl --disk-
 the RAM fallback log, this is volatile -- journal contents are cleared on every reboot/power
 loss, which is exactly the tradeoff being made to keep it off the SD card.
 
-**Resulting behavior:** once the `STEREOREC` USB mounts, no log writes hit the SD card at all.
+**Resulting behavior:** once a USB drive mounts, no log writes hit the SD card at all.
 The SD is touched only during the boot window before the USB mounts (and while it's absent),
 and even then the writes land on tmpfs (RAM), not flash — `disable_fallback_log: true` removes
 even that.

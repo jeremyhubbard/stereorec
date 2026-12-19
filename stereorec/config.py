@@ -21,6 +21,28 @@ def _env_bool(value: str) -> bool:
 class Config:
     # Storage / USB
     usb_label: str = "STEREOREC"
+    # Optional second drive, by label; None means no labelled backup. Recording
+    # moves to the next drive in priority order when the current one is missing,
+    # unwritable, or below min_free_mb.
+    backup_usb_label: Optional[str] = None
+    # Unlabelled drives: when true, any USB storage drive can be recorded to.
+    # Drives with the labels above always come first; other drives follow in
+    # USB-port order (usb_port_priority first, then the rest by port number).
+    use_any_usb_drive: bool = True
+    # Mount USB drives that nothing else has mounted (needed on a headless Pi,
+    # where only fstab entries get mounted). Mounts go under auto_mount_dir and
+    # are unmounted on shutdown. Never under /run/stereorec: systemd deletes
+    # that folder when the service stops.
+    auto_mount_usb: bool = True
+    auto_mount_dir: str = "/media/stereorec"
+    # Before auto-mounting an ext2/3/4 drive flagged with filesystem errors, run
+    # `e2fsck -p` (safe automatic repairs only) in the background. Unflagged
+    # drives mount immediately. A drive with errors e2fsck can't fix safely is
+    # not mounted, so footage already on it isn't put at risk.
+    fsck_before_mount: bool = True
+    # USB port ids (as tools/list_usb_drives.py prints them, e.g. "2-1") in
+    # priority order. The first one present is the primary.
+    usb_port_priority: Tuple[str, ...] = ()
     mount_roots: Tuple[str, ...] = ("/media", "/mnt", "/run/media")
     min_free_mb: int = 1024
     low_space_warn_mb: int = 2048
@@ -42,6 +64,15 @@ class Config:
     # Video output
     video_container: str = "ts"
     video_filename_prefix: str = "video"
+
+    # Audio (USB microphone, muxed into the video file)
+    audio_enabled: bool = True
+    audio_device: Optional[str] = None
+    audio_samplerate: int = 48000
+    audio_channels: int = 1
+    audio_codec: str = "aac"
+    audio_bitrate: int = 128_000
+    audio_sync_s: float = 0.0
 
     # Health / recovery
     frame_stall_threshold_s: float = 4.0
@@ -97,7 +128,19 @@ class Config:
         config = cls()
         config._apply_json_overrides()
         config._apply_env_overrides()
+        if config.backup_usb_label and config.backup_usb_label == config.usb_label:
+            logger.warning(
+                "backup_usb_label is the same as usb_label (%r) -- ignoring it; "
+                "give the backup drive a different label",
+                config.usb_label,
+            )
         return config
+
+    def usb_labels(self) -> Tuple[str, ...]:
+        """Drive labels in priority order: the primary, then the backup if one is set."""
+        if self.backup_usb_label and self.backup_usb_label != self.usb_label:
+            return (self.usb_label, self.backup_usb_label)
+        return (self.usb_label,)
 
     def _apply_json_overrides(self) -> None:
         path = os.environ.get("STEREOREC_CONFIG")
@@ -130,7 +173,14 @@ class Config:
     def _apply_env_overrides(self) -> None:
         if "STEREOREC_USB_LABEL" in os.environ:
             self.usb_label = os.environ["STEREOREC_USB_LABEL"]
+        if "STEREOREC_BACKUP_USB_LABEL" in os.environ:
+            # An empty value turns failover off.
+            self.backup_usb_label = os.environ["STEREOREC_BACKUP_USB_LABEL"] or None
+        if "STEREOREC_ANY_USB_DRIVE" in os.environ:
+            self.use_any_usb_drive = _env_bool(os.environ["STEREOREC_ANY_USB_DRIVE"])
         if "STEREOREC_LOG_LEVEL" in os.environ:
             self.log_level = os.environ["STEREOREC_LOG_LEVEL"]
         if "STEREOREC_AUTOSTART" in os.environ:
             self.auto_start = _env_bool(os.environ["STEREOREC_AUTOSTART"])
+        if "STEREOREC_AUDIO" in os.environ:
+            self.audio_enabled = _env_bool(os.environ["STEREOREC_AUDIO"])

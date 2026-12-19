@@ -48,6 +48,22 @@ def atomic_write_json(path: str, obj: Any) -> None:
     atomic_write_bytes(path, json.dumps(obj, indent=2, sort_keys=True).encode("utf-8"))
 
 
+def is_writable_dir(path: str, probe_name: str = ".stereorec_write_probe") -> bool:
+    """True if a small file can be created and deleted in ``path`` right now.
+
+    Catches what os.access() can't: a drive that was yanked, or whose filesystem
+    went read-only after an error (errors=remount-ro).
+    """
+    probe_path = os.path.join(path, probe_name)
+    try:
+        with open(probe_path, "wb") as fh:
+            fh.write(b"ok")
+        os.unlink(probe_path)
+        return True
+    except OSError:
+        return False
+
+
 def free_space_mb(path: str) -> float:
     usage = shutil.disk_usage(path)
     return usage.free / (1024 * 1024)

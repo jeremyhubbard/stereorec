@@ -13,11 +13,13 @@ import logging
 import os
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
+from stereorec import audio
 from stereorec.camera_manager import CameraManager
 from stereorec.config import Config
 from stereorec.state_manager import StateManager
+from stereorec.util import is_writable_dir
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,17 @@ class Recorder:
         self._last_size: Optional[int] = None
         self._monitor_stop = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
+        self._output = None
+        self._audio_device: Optional[str] = None
+        # Set once an audio recording's ffmpeg dies on its own (mic unplugged,
+        # device busy, unsupported format...). Every later run in this process
+        # is video-only, so a bad microphone costs one recovery cycle and
+        # never puts video at risk again.
+        self._audio_failed = False
+        # Highest file number used so far in this process (= this session). File
+        # numbers keep counting up across a failover to the backup drive, so the
+        # order of a session's files is clear even when they're split over two drives.
+        self._last_index = 0
 
     def start(self, session_dir: str, state_manager: StateManager) -> bool:
         picam2 = self.camera_manager.picam2
@@ -49,12 +62,11 @@ class Recorder:
             return False
         try:
             from picamera2.encoders import H264Encoder
-            from picamera2.outputs import FfmpegOutput
         except ImportError:
             logger.warning("picamera2 encoders/outputs unavailable -- cannot record")
             return False
 
-        filename = self._next_filename(session_dir)
+        index, filename = self._next_filename(session_dir)
         path = os.path.join(session_dir, filename)
         try:
             encoder = H264Encoder(
@@ -71,7 +83,13 @@ class Recorder:
                 output_spec = f"-movflags frag_keyframe+empty_moov {path}"
             else:
                 output_spec = path
-            output = FfmpegOutput(output_spec)
+
+            if self._audio_failed:
+                audio_device = None
+                logger.warning("Audio disabled for this session after an earlier failure")
+            else:
+                audio_device = audio.resolve_audio_device(self.config)
+            output = audio.make_output(output_spec, audio_device, self.config)
 
             picam2.start_recording(encoder, output)
         except Exception:
@@ -80,6 +98,13 @@ class Recorder:
                 self._on_fault("start_failed")
             return False
 
+        self._output = output
+        self._audio_device = audio_device
+        if audio_device:
+            logger.info("Recording audio from %s", audio_device)
+        else:
+            logger.info("Recording without audio")
+        self._last_index = index
         self._current_path = path
         self._recording = True
         self._last_size = None
@@ -94,18 +119,50 @@ class Recorder:
         logger.info("Recording started: %s", path)
         return True
 
-    def _next_filename(self, session_dir: str) -> str:
+    def _next_filename(self, session_dir: str) -> Tuple[int, str]:
         ext = self.config.video_container
         prefix = self.config.video_filename_prefix
-        index = 1
+        index = self._last_index + 1
         while True:
             name = f"{prefix}.{ext}" if index == 1 else f"{prefix}_{index}.{ext}"
             if not os.path.exists(os.path.join(session_dir, name)):
-                return name
+                return index, name
             index += 1
 
     def _monitor_loop(self, state_manager: StateManager) -> None:
         while not self._monitor_stop.wait(_MONITOR_INTERVAL_S):
+            proc = getattr(self._output, "ffmpeg", None)
+            returncode = proc.poll() if proc is not None else None
+            if returncode is not None:
+                # ffmpeg only exits by itself if something broke: either the
+                # drive (yanked, or read-only after a filesystem error) or,
+                # with audio on, most likely the microphone. Check the drive
+                # first, so a drive fault doesn't cost audio on the drive
+                # recording fails over to.
+                logger.error(
+                    "ffmpeg exited unexpectedly (code %s) while recording %s",
+                    returncode,
+                    self._current_path,
+                )
+                if not is_writable_dir(os.path.dirname(self._current_path)):
+                    logger.error(
+                        "The recording drive stopped accepting writes -- treating this as "
+                        "a drive fault, not a microphone fault (audio stays on)"
+                    )
+                    if self._on_fault:
+                        self._on_fault("drive_unwritable")
+                    return
+                if self._audio_device:
+                    logger.warning(
+                        "Disabling audio (%s) for the rest of this session -- "
+                        "recovery will resume video-only",
+                        self._audio_device,
+                    )
+                    self._audio_failed = True
+                if self._on_fault:
+                    self._on_fault("ffmpeg_exited")
+                return
+
             try:
                 size = os.path.getsize(self._current_path)
             except OSError:
@@ -149,6 +206,8 @@ class Recorder:
                 except Exception:
                     logger.exception("Error stopping recording")
             self._recording = False
+            self._output = None
+            self._audio_device = None
 
         if state_manager is not None:
             state_manager.set_recording_active(False)

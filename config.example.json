@@ -7,6 +7,9 @@
   "video_container": "ts",
 
   "usb_label": "STEREOREC",
+  "backup_usb_label": null,
+  "use_any_usb_drive": true,
+  "usb_port_priority": [],
   "min_free_mb": 1024,
 
   "led_enabled": true,

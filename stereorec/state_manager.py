@@ -22,9 +22,15 @@ _TOUCH_INTERVAL_S = 5.0
 class StateManager:
     """Owns state.json for one session. Only the orchestrator thread should call this."""
 
-    def __init__(self, session_dir: str, session_id: str, pid: int):
+    def __init__(
+        self, session_dir: str, session_id: str, pid: int, drive: Optional[str] = None
+    ):
         self._lock = threading.Lock()
+        # Public so the orchestrator can retarget it if the same drive comes back
+        # at a different mount path (keeps this drive's video_files list intact).
         self.session_dir = session_dir
+        # Drive id: its label (e.g. "STEREOREC") or "<label|USB>@<port>:<uuid>".
+        self.drive = drive
         self.session_id = session_id
         self.pid = pid
         self.state = State.BOOTING
@@ -69,6 +75,7 @@ class StateManager:
     def _write(self) -> None:
         data = {
             "session_id": self.session_id,
+            "drive": self.drive,
             "state": self.state.value,
             "video_files": list(self.video_files),
             "current_video_file": self.current_video_file,
