@@ -69,6 +69,7 @@ class RecorderApp:
         self._primary_drive: Optional[str] = None
 
         self._low_space_warned = False
+        self._no_room_warned = False
         self._restart_attempts = 0
         self._last_recovery_attempt = 0.0
         self._last_watchdog_ping = 0.0
@@ -358,7 +359,10 @@ class RecorderApp:
             active = None
 
         if active is not None:
-            self._warn_low_space(active, free[active])
+            spare = sum(
+                1 for lbl, mb in free.items() if lbl != active and mb >= self.config.min_free_mb
+            )
+            self._warn_low_space(active, free[active], spare)
 
         min_free = self.config.min_free_mb
         if active is not None and self.recorder.is_recording and free[active] >= min_free:
@@ -367,6 +371,16 @@ class RecorderApp:
         labels = list(mounts)  # the poller lists drives in priority order
         target = next((lbl for lbl in labels if free.get(lbl, -1.0) >= min_free), None)
         has_room = target is not None
+        if has_room:
+            self._no_room_warned = False
+        elif free and not self._no_room_warned:
+            logger.warning(
+                "LOW_SPACE: no drive has min_free_mb (%d MB) free -- recording stopped, "
+                "nothing to fail over to (%s)",
+                min_free,
+                ", ".join(f"{lbl}: {mb:.0f} MB free" for lbl, mb in free.items()),
+            )
+            self._no_room_warned = True
         if target is None:
             if active is not None:
                 return False  # stay on it for state.json + logs; the caller stops recording
@@ -396,14 +410,19 @@ class RecorderApp:
             self._activate_drive(target, mounts[target])
         return has_room
 
-    def _warn_low_space(self, label: str, free_mb: float) -> None:
+    def _warn_low_space(self, label: str, free_mb: float, other_drives: int) -> None:
         if free_mb < self.config.low_space_warn_mb:
             if not self._low_space_warned:
                 logger.warning(
-                    "LOW_SPACE on drive %s: %.0f MB free (warn threshold %d MB)",
+                    "LOW_SPACE on drive %s: %.0f MB free (warn threshold %d MB); "
+                    "recording stops below %d MB. %s",
                     label,
                     free_mb,
                     self.config.low_space_warn_mb,
+                    self.config.min_free_mb,
+                    f"{other_drives} other drive(s) with room to fail over to."
+                    if other_drives
+                    else "NO other drive with room to fail over to.",
                 )
                 self._low_space_warned = True
         else:

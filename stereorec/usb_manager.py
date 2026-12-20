@@ -26,6 +26,7 @@ import re
 import subprocess
 import threading
 import time
+from collections import Counter
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from stereorec.config import Config
@@ -306,6 +307,9 @@ class UsbManager:
         self._fsck_lock = threading.Lock()
         self._fsck_running: Set[Tuple[str, str]] = set()
         self._fsck_results: Dict[Tuple[str, str], bool] = {}
+        # Log-once bookkeeping, poller thread only.
+        self._dup_labels_warned: Tuple[str, ...] = ()
+        self._unwritable_warned: Set[str] = set()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="usb-poller", daemon=True)
 
@@ -356,17 +360,39 @@ class UsbManager:
                 del self._fsck_results[ident]  # unplugged before its result was used
         self._drop_dead_mounts(present)
 
+        label_counts = Counter(d.label for d in drives if d.label in labels)
+        duplicates = tuple(sorted(lbl for lbl, n in label_counts.items() if n > 1))
+        if duplicates and duplicates != self._dup_labels_warned:
+            for lbl in duplicates:
+                ports = ", ".join(d.port or d.disk for d in drives if d.label == lbl)
+                logger.warning(
+                    "%d drives are labelled %s (ports %s). Both are used: the first in port "
+                    "order gets the %s slot, the other ranks after the labelled drives. "
+                    "Give them different labels (e.g. STEREOBAK) to choose which is the primary",
+                    label_counts[lbl],
+                    lbl,
+                    ports,
+                    lbl,
+                )
+        self._dup_labels_warned = duplicates
+
         proc_mounts = _proc_mounts()
         labelled: Dict[str, str] = {}
         others: List[Tuple[str, str]] = []
         for drive in drives:
             is_labelled = drive.label in labels and drive.label not in labelled
-            if is_labelled:
-                # An fstab/desktop mount of a labelled drive wins, so a drive set up
-                # with x-systemd.automount isn't mounted a second time here.
-                mountpoint = _resolve_by_label(drive.label) or _scan_mount_roots(
-                    self.config, drive.label
-                )
+            if (
+                is_labelled
+                and label_counts[drive.label] == 1
+                and _mountpoint_of(drive.device, proc_mounts) is None
+            ):
+                # Not mounted yet, but an fstab x-systemd.automount point for its
+                # label may exist (it only mounts the device on first access): use
+                # it rather than mounting the drive a second time. Only when the
+                # label is unique -- a mount found by label alone could be the other
+                # drive's. (Mounted drives are matched by device in _ensure_mounted,
+                # never by label: /dev/disk/by-label points at only one drive.)
+                mountpoint = _scan_mount_roots(self.config, drive.label)
                 if mountpoint:
                     labelled[drive.label] = mountpoint
                     continue
@@ -395,6 +421,15 @@ class UsbManager:
             seen.add(mountpoint)
             if self._write_probe(mountpoint):
                 found[key] = mountpoint
+                self._unwritable_warned.discard(mountpoint)
+            elif mountpoint not in self._unwritable_warned:
+                # Otherwise a mounted-but-read-only drive would be skipped silently.
+                logger.warning(
+                    "USB drive %s is mounted at %s but not writable -- not recording to it",
+                    key,
+                    mountpoint,
+                )
+                self._unwritable_warned.add(mountpoint)
 
         with self._lock:
             previous = self._mounts

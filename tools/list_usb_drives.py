@@ -55,6 +55,14 @@ def main() -> int:
             f"{d.label or '-':<14}{used_as:<34}{mounted}"
         )
     print()
+    for lbl in labels:
+        same = [d for d in drives if d.label == lbl]
+        if len(same) > 1:
+            print(
+                f"WARNING: {len(same)} drives are labelled {lbl}. Both are used, but which one "
+                f"is the primary depends on the port. Relabel one (e.g. "
+                f"sudo exfatlabel {same[1].device} STEREOBAK) to choose."
+            )
     print("Drive #1 is the primary; the recorder fails over down the list.")
     print(f"usb_port_priority is currently: {list(config.usb_port_priority) or 'not set (port number order)'}")
     return 0

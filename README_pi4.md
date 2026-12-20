@@ -346,7 +346,10 @@ sudo /opt/stereorec/venv/bin/python -m stereorec
 ```
 Confirm pixel 0 follows the state machine live — blue during `BOOTING`, green in `IDLE`, red
 once `RECORDING` starts, raspberry (purple-red) when recording on a backup drive after a
-failover, yellow if forced into `RECOVERING` (e.g. pull the USB) — and, if
+failover, yellow if forced into `RECOVERING` (e.g. pull the USB). **If recording shows
+green and idle shows red**, the strip's color order doesn't match `led_pixel_order`: set
+`"led_pixel_order": "RGB"` in config.json (the default `"GRB"` suits most WS2812 strips, but
+not all). And, if
 `led_count >= 2`, pixel 1 reflects the thermal zone (off/amber/red — see
 [Thermal protection](#thermal-protection)). Both should go dark within `TimeoutStopSec` of
 Ctrl-C/`SIGTERM` (the graceful shutdown blanks the strip while the Pi still has power).
@@ -968,6 +971,12 @@ sudo exfatlabel /dev/sdb1 STEREOBAK      # or fatlabel / e2label, matching the f
 ```
 To record **only** to labelled drives and ignore every other USB drive, set
 `"use_any_usb_drive": false`.
+
+**Don't give two drives the same label.** Both drives are still used, but the port decides
+which one is the primary, and the log warns `2 drives are labelled STEREOREC`. The desktop
+also mounts the second one as `/media/pi/STEREOREC1`. Give the backup its own label
+(`STEREOBAK`). Before a fix on 2026-12-19, two same-label drives could hide one of them, so
+failover had nowhere to go.
 
 > **Any USB drive plugged in can be recorded to** while `use_any_usb_drive` is on. StereoRec
 > never formats or deletes anything; it only adds a `STEREOREC/` folder. Even so, a personal
