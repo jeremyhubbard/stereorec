@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 # journal around a stall.
 SLOW_CLOSE_WARN_S = 1.0
 
+# How often the camera sensor's own temperature is read.
+SENSOR_TEMP_INTERVAL_S = 60.0
+
 # The largest frame the Pi 4's H.264 encoder records whole. It accepts larger ones
 # without an error, but drops the columns past 1920 (part of the right eye) and turns
 # the rows past 1088 into garbage. Both measured with tools/test_frame_size.py.
@@ -68,6 +71,10 @@ class CameraManager:
         self._frame_lock = threading.Lock()
         self._last_frame_time = 0.0
         self._stall_callback: Optional[Callable[[], None]] = None
+        # The sensor's own temperature, or None while it isn't known. Not every camera
+        # board passes it on.
+        self.sensor_temp_c: Optional[float] = None
+        self._sensor_temp_due = 0.0
         self._health_stop = threading.Event()
         self._health_thread: Optional[threading.Thread] = None
         self._stopping = threading.Event()
@@ -170,7 +177,18 @@ class CameraManager:
 
     def _pre_callback(self, request) -> None:
         with self._frame_lock:
-            self._last_frame_time = time.monotonic()
+            self._last_frame_time = now = time.monotonic()
+        if now >= self._sensor_temp_due:
+            self._sensor_temp_due = now + SENSOR_TEMP_INTERVAL_S
+            self._read_sensor_temp(request)
+
+    def _read_sensor_temp(self, request) -> None:
+        try:
+            value = request.get_metadata().get("SensorTemperature")
+            self.sensor_temp_c = None if value is None else float(value)
+        except Exception as exc:  # never let this disturb the recording
+            logger.debug("Could not read the camera's temperature: %s", exc)
+            self.sensor_temp_c = None
 
     def _health_loop(self) -> None:
         while not self._health_stop.is_set():
@@ -199,3 +217,5 @@ class CameraManager:
             else:
                 logger.debug("picam2.close() took %.2fs", close_elapsed)
             self.picam2 = None
+        self.sensor_temp_c = None
+        self._sensor_temp_due = 0.0

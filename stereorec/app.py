@@ -97,7 +97,11 @@ class RecorderApp:
         self.camera_manager = CameraManager(config)
         self.camera_manager.set_stall_callback(self._on_stall)
         self.recorder = Recorder(self.camera_manager, config, on_fault=self._on_fault)
-        self.thermal_manager = ThermalManager(config, on_zone_change=self._on_thermal_zone_change)
+        self.thermal_manager = ThermalManager(
+            config,
+            on_zone_change=self._on_thermal_zone_change,
+            read_camera_temp=lambda: self.camera_manager.sensor_temp_c,
+        )
         self.led_manager = LedManager(config)
 
     # -- entry point ---------------------------------------------------

@@ -5,7 +5,11 @@ Planned work, in order. Each item is evaluated before anything is built.
 ## 0. Finish testing and verification
 
 - [x] Record on the Pi with the new 1920×1080 size. Both eyes whole, about 30 fps, no gaps.
-- [ ] Record for about 90 minutes with the new size. Temperature, gaps, both eyes still whole.
+- [x] Record for about 90 minutes with the new size (2026-12-22: 1 h 59 min in one file, 30 fps, no
+      gaps, both eyes whole). Indoors the CPU passed 70 °C after 35 minutes and stayed above it for
+      the last 57. It stayed below 80 °C, where recording stops, but the peak wasn't logged.
+- [ ] Heat outside: compare the logged temperatures as summer approaches. The Pi has heatsinks, and
+      there are mounts for a small fan. Add it if the CPU gets close to 80 °C.
 - [x] Clock fix: restart the Pi with the internet connected and record. When the clock is corrected,
       a new file starts right away and sound and picture match, but about 7 s is still missing
       between the two files (2026-12-22). Only happens when the Pi gets internet after power-up.
@@ -14,8 +18,8 @@ Planned work, in order. Each item is evaluated before anything is built.
       the LEDs. The updater switched their hardware off when it exited, after the recorder had
       started using it.
 - [x] LEDs go off as the last step after stopping with the button (2026-12-22, after a restart).
-- [ ] LED fix: after the next update, stop with the button without restarting first. The red LED goes
-      off.
+- [x] LED fix: after an update, stop with the button without restarting first. The red LED goes off
+      (2026-12-22).
 - [ ] Set the drive labels in the Pi's `config.json` (`STEREOBAK` main, `STEREOREC1` backup).
 - [ ] Stitching: make a new calibration from the first new-size recording. Calibrations made
       before the size change stitch new recordings wrongly.
@@ -49,6 +53,9 @@ Points to settle:
 ## 3. Player metrics: distance and top speed
 
 Runs on the PC, on the finished videos from the stitching scripts.
+
+Started 2026-12-22, ahead of the live view. First look at existing games: the camera doesn't move,
+many field lines are visible, and players on the far side are still about 50 pixels tall.
 
 - [ ] Distance covered during the game, per player.
 - [ ] Top speed, per player.

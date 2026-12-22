@@ -1176,6 +1176,24 @@ If `led_enabled: true` and `led_count >= 2`, pixel 1 shows the live thermal zone
 pixels only the state indicator (pixel 0) is shown, but the safe-stop behavior and logging
 still apply regardless of whether LEDs are enabled at all.
 
+The temperatures are logged every 10 minutes, and the highest ones when the recorder stops:
+
+```bash
+grep -i "temperatures" stereorec.log
+```
+
+`throttled=0x0` means the Pi hasn't slowed itself down or run short of power since it started. The
+camera's temperature comes from the sensor itself and is left out if the camera board doesn't pass
+it on.
+
+Rated temperatures (check the data sheet of your exact parts):
+
+| Part | Rated for | Notes |
+|---|---|---|
+| Raspberry Pi 4 | 0 to 50 °C air around it | The CPU itself may be hotter. It slows down from 80 °C. |
+| IMX477 camera sensor | -20 to 75 °C, full picture quality up to 60 °C | Nothing found for Arducam's board. |
+| WS2812B LEDs | up to 65, 80 or 85 °C, depending on the version | |
+
 Tune `temp_warning_c` / `temp_danger_c` / `temp_recovery_hysteresis_c` / `temp_poll_interval_s`
 in `config.json` — see [Configuration](#configuration) below. On a dev machine with no
 readable thermal zone, the monitor logs one warning and reports `normal` permanently rather

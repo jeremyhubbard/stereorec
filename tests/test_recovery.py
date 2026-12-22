@@ -14,7 +14,15 @@ from unittest import mock
 
 from tests import fakes  # noqa: F401  (must come before stereorec imports)
 from stereorec import app as app_module
-from stereorec import camera_manager, led_manager, logging_setup, state_manager, usb_manager, util
+from stereorec import (
+    camera_manager,
+    led_manager,
+    logging_setup,
+    state_manager,
+    thermal_manager,
+    usb_manager,
+    util,
+)
 from stereorec.config import Config
 from stereorec.states import State
 
@@ -367,6 +375,57 @@ class CameraOpenTest(unittest.TestCase):
                 self.assertEqual(requested["main"], {"size": (1920, 1080)})
                 manager.close()
         self.assertEqual(reads.call_count, 1)
+
+
+    def test_sensor_temperature_is_read_once_a_minute_and_never_raises(self):
+        manager = camera_manager.CameraManager(Config())
+        request = mock.Mock()
+        request.get_metadata.return_value = {"SensorTemperature": 41.0}
+        for _ in range(5):
+            manager._pre_callback(request)
+        self.assertEqual(manager.sensor_temp_c, 41.0)
+        request.get_metadata.assert_called_once()
+
+        for answer in ({"return_value": {}}, {"side_effect": RuntimeError("no metadata")}):
+            manager._sensor_temp_due = 0.0
+            manager.sensor_temp_c = 41.0
+            request.get_metadata.configure_mock(**answer)
+            manager._pre_callback(request)
+            self.assertIsNone(manager.sensor_temp_c)
+
+
+class TemperatureLogTest(unittest.TestCase):
+    def log(self, readings, minutes_apart):
+        """What's logged for these (CPU, camera) readings."""
+        lines = []
+        camera = iter([reading[1] for reading in readings])
+        manager = thermal_manager.ThermalManager(Config(), read_camera_temp=lambda: next(camera))
+        manager._thread = mock.Mock()
+        with mock.patch.object(thermal_manager, "time") as clock, mock.patch.object(
+            thermal_manager, "read_throttled_flags", return_value="0x0"
+        ), mock.patch.object(
+            thermal_manager.logger, "info", lambda text, *args: lines.append(text % args)
+        ):
+            for i, (cpu, _) in enumerate(readings):
+                clock.monotonic.return_value = 1000.0 + i * minutes_apart * 60
+                manager._log_temperatures(cpu)
+            manager.stop()
+        return lines
+
+    def test_every_ten_minutes_and_the_highest_at_the_end(self):
+        lines = self.log([(50.0, None), (74.2, 45.0), (71.0, 44.0), (70.0, 43.0)], minutes_apart=5)
+        self.assertEqual(
+            lines,
+            [
+                "Temperatures: CPU 50.0C (highest so far: CPU 50.0C), throttled=0x0",
+                "Temperatures: CPU 71.0C, camera 44C (highest so far: CPU 74.2C, camera 45C), "
+                "throttled=0x0",
+                "Highest temperatures: CPU 74.2C, camera 45C",
+            ],
+        )
+
+    def test_nothing_without_a_reading(self):
+        self.assertEqual(self.log([], minutes_apart=5), [])
 
 
 class LedTest(unittest.TestCase):
