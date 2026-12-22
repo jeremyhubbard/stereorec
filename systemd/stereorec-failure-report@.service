@@ -1,9 +1,14 @@
+# Started by stereorec.service's ExecStopPost=. The instance name is why it
+# failed, e.g. stereorec-failure-report@watchdog.service.
 [Unit]
-Description=Capture diagnostics after %i failed
+Description=Capture diagnostics after stereorec failed (%i)
+# A crash loop would otherwise write a near-identical report every few seconds.
+StartLimitIntervalSec=10min
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
-ExecStart=/opt/stereorec/venv/bin/python /opt/stereorec/tools/log_failure_report.py %i
+ExecStart=/opt/stereorec/venv/bin/python /opt/stereorec/tools/log_failure_report.py stereorec.service %i
 Environment=STEREOREC_CONFIG=/opt/stereorec/config.json
 StandardOutput=journal
 StandardError=journal

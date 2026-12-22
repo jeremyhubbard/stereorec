@@ -2,12 +2,6 @@
 Description=StereoRec stereo video recorder
 After=local-fs.target
 Wants=local-fs.target
-# Fires on any non-clean stop (watchdog timeout, OOM kill, uncaught fatal
-# exception, etc.) -- a graceful `systemctl stop`/SIGTERM shutdown exits 0 and
-# does NOT trigger this. Runs alongside Restart=always, not instead of it; see
-# stereorec-failure-report@.service and README_pi4.md's "Auto-updating over
-# Ethernet" section's neighbor, "Diagnosing watchdog/crash restarts".
-OnFailure=stereorec-failure-report@%n.service
 # Never give up restarting. By default systemd stops trying after 5 failures in
 # 10s, which would leave an unattended recorder down until someone reboots it.
 StartLimitIntervalSec=0
@@ -31,14 +25,23 @@ RestartSec=2
 # The app pings every tick and between the slow steps of a recovery, so this only
 # has to be longer than the slowest single step (e.g. opening the camera).
 WatchdogSec=60
+# After any non-clean stop (watchdog timeout, OOM kill, crash, ...), start a
+# failure report in the background, so it never delays the restart. A normal
+# `systemctl stop` has SERVICE_RESULT=success and is skipped. Not OnFailure=:
+# systemd 252 (Bookworm) ignores that while Restart= is going to restart the
+# service. See README_pi4.md's "Diagnosing watchdog/crash restarts".
+ExecStopPost=-/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || exec systemctl --no-block start "stereorec-failure-report@$$SERVICE_RESULT.service"'
 KillSignal=SIGTERM
 TimeoutStopSec=90
 StandardOutput=journal
 StandardError=journal
 
-# tmpfs, service-owned and auto-cleaned, backing the RAM fallback_log_dir
-# default (/run/stereorec) so steady-state logging never touches the SD card.
+# tmpfs, backing the RAM fallback_log_dir default (/run/stereorec) so
+# steady-state logging never touches the SD card. Preserve: by default systemd
+# deletes this directory on every stop, and with it the updater's log (it stops
+# this service partway through), the health log and the failure reports.
 RuntimeDirectory=stereorec
+RuntimeDirectoryPreserve=yes
 RuntimeDirectoryMode=0755
 
 [Install]

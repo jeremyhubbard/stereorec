@@ -31,8 +31,8 @@ class Config:
     use_any_usb_drive: bool = True
     # Mount USB drives that nothing else has mounted (needed on a headless Pi,
     # where only fstab entries get mounted). Mounts go under auto_mount_dir and
-    # are unmounted on shutdown. Never under /run/stereorec: systemd deletes
-    # that folder when the service stops.
+    # are unmounted on shutdown. Never under /run/stereorec: systemd manages
+    # that folder and may delete it when the service stops.
     auto_mount_usb: bool = True
     auto_mount_dir: str = "/media/stereorec"
     # Before auto-mounting an ext2/3/4 drive flagged with filesystem errors, run

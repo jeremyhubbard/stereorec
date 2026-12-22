@@ -2,9 +2,9 @@
 """check_service_health.py -- notice, repeatedly, when stereorec.service is down.
 
 Run every few minutes by systemd/stereorec-health-check.timer. Restart=always
-plus stereorec.service's OnFailure= diagnostics (see log_failure_report.py)
+plus stereorec.service's failure reports (see log_failure_report.py)
 handle and explain most unexpected stops, but neither one keeps reminding
-anyone if the service is still down 20 minutes later: OnFailure= fires once,
+anyone if the service is still down 20 minutes later: a report is written once,
 and a StartLimitBurst exhaustion (Result=start-limit-hit) means systemd has
 stopped even trying to restart it. This script is the "LEDs are dark and
 staying dark" field symptom made loud and repeating in the logs -- purely

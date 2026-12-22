@@ -207,7 +207,7 @@ RasPiCam/
 │   ├── correct_aspect.py       # offline anamorphic aspect-ratio correction
 │   ├── check_for_update.py     # git fetch/pull + restart, see Auto-updating over Ethernet
 │   ├── update_button_watcher.py  # optional GPIO button -> on-demand update check
-│   ├── log_failure_report.py   # OnFailure= diagnostics bundle, see Diagnosing watchdog/crash restarts
+│   ├── log_failure_report.py   # crash diagnostics bundle, see Diagnosing watchdog/crash restarts
 │   ├── check_service_health.py # periodic "is stereorec still running" check, see same section
 │   └── list_usb_drives.py      # lists USB drives + port ids in recording priority order
 ├── systemd/
@@ -215,7 +215,7 @@ RasPiCam/
 │   ├── stereorec-update.service   # one-shot: runs check_for_update.py
 │   ├── stereorec-update.timer     # triggers the above every few minutes
 │   ├── stereorec-update-button.service  # optional: runs update_button_watcher.py
-│   ├── stereorec-failure-report@.service  # OnFailure= companion: runs log_failure_report.py
+│   ├── stereorec-failure-report@.service  # started on a crash: runs log_failure_report.py
 │   ├── stereorec-health-check.service     # one-shot: runs check_service_health.py
 │   └── stereorec-health-check.timer       # triggers the above every few minutes
 ├── .gitignore
@@ -393,8 +393,8 @@ sudo /opt/stereorec/venv/bin/pip install -r requirements.txt
 #    backend and for camera/GPIO access); its RuntimeDirectory=stereorec line creates
 #    /run/stereorec (tmpfs) automatically for the RAM fallback_log_dir default -- no
 #    manual log-directory setup needed.
-#    Also install the OnFailure= diagnostics companion (no `enable` needed -- systemd
-#    only instantiates it on demand when stereorec.service fails; see
+#    Also install the crash diagnostics companion (no `enable` needed --
+#    stereorec.service starts it on demand when it fails; see
 #    Diagnosing watchdog/crash restarts below):
 sudo cp systemd/stereorec.service systemd/stereorec-failure-report@.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -567,37 +567,51 @@ offline since the check just times out fast):
 
 1. `git fetch` (15s timeout) — no network/unreachable just means "nothing to do."
 2. Compare local `HEAD` to the upstream ref — equal means already up to date.
-3. Otherwise: light pixel 0 with `led_update_color` (cyan by default — see
-   [Status LEDs](#configuration)), `systemctl stop stereorec` (graceful — finalizes any
-   in-progress recording exactly like a manual stop), `git pull --ff-only`,
-   `pip install -r requirements.txt`, then a `python -m py_compile` sanity check.
-   * **Success:** blank the LED and `systemctl start stereorec` — recording resumes
-     automatically via `auto_start` in a new session, and the main app's own startup sequence
-     immediately takes the strip back over. It also compares `config.example.json`'s keys
-     against your (gitignored, never-modified) `config.json` and logs a warning listing any
-     new fields the example has that yours doesn't — a pull can add new tunables, but it can
-     never see or touch your actual config, so this is the only way you'd otherwise find out
-     one exists.
-   * **Failure:** log the error, `git reset --hard` back to the pre-update commit, blank the
-     LED, and restart on the known-good code anyway (auto-rollback, not a stuck/stopped
-     device) — the bad commit is left for you to fix in the repo.
+3. Otherwise, **check the new commit while recording continues**. It's unpacked in RAM, then:
+   it must be a fast-forward that doesn't touch files edited on the device, every Python file
+   must compile, and systemd must accept any changed service files. If `requirements.txt`
+   changed, `pip install` runs too. If anything fails, the error is logged and the recorder is
+   never touched. The next check tries again.
+4. Only then interrupt recording: `systemctl stop stereorec` (graceful — finalizes the file
+   exactly like a manual stop), light pixel 0 with `led_update_color` (cyan by default — see
+   [Status LEDs](#configuration)), switch to the new commit, install changed service files, and
+   start `stereorec` again. Recording resumes via `auto_start` in a new session.
+   * **If the new version doesn't start,** code and service files are rolled back and the old
+     version is started. This catches a crash while the program is loading (a bad import, say),
+     not one that comes later.
+   * **A commit that fails at this stage is tried only once,** so it can't keep interrupting
+     recordings. It's remembered in `/run/stereorec-update-failed` until you push a newer commit,
+     delete that file, or reboot.
+   * **The recorder is always started again**, even if stopping it timed out or a step crashed.
+     A failed start is tried 3 times, then logged as `CRITICAL`.
+   * It also compares `config.example.json`'s keys against your (gitignored, never-modified)
+     `config.json` and logs a warning listing any new fields the example has that yours doesn't.
 
-Each step above (stop, pull, pip install, py_compile, restart) is logged individually with its
-own elapsed time, so a stuck run shows exactly which step it was in.
+**Service files.** Files from `systemd/` that are already installed in `/etc/systemd/system/` are
+kept up to date automatically. Even with no new commit, each check updates any that are behind,
+without stopping the recorder (some `stereorec.service` settings then wait for its next restart).
+Not touched:
+* **Units you haven't installed.** New or optional ones still need the `cp` and `enable` commands
+  from [Installation](#installation-raspberry-pi-4-raspberry-pi-os-bookworm-or-trixie).
+* **Units you've edited by hand.** They're logged as `edited by hand` and left alone. Put your own
+  settings in a drop-in instead (`sudo systemctl edit stereorec`), which survives updates.
+* `journald-volatile.conf`, which is installed elsewhere.
 
-> **If the updater itself gets killed mid-run** (observed cause: `git pull` + `pip install` +
+Slow steps are logged with their elapsed time.
+
+> **If the updater itself gets killed mid-run** (observed cause: `pip install` +
 > `py_compile`'s own timeouts can sum to well over systemd's default oneshot timeout —
-> `stereorec-update.service` sets `TimeoutStartSec=600` to fix that directly), a SIGTERM
+> `stereorec-update.service` sets `TimeoutStartSec=1200` to fix that directly), a SIGTERM
 > handler still force-restarts `stereorec` and flushes whatever log was captured before exiting
-> — so a kill after `stop` but before this script's own `start` no longer leaves the recorder
+> — so a kill during or after `stop` but before this script's own `start` no longer leaves the recorder
 > stopped until a manual reboot. Look for a `CRITICAL` log line naming the phase it died in
-> (`stopping service`, `git pull`, `pip install`, `py_compile`, `restarting service`) if this
+> (`py_compile`, `pip install`, `stopping service`, `installing`, `restarting service`, ...) if this
 > ever fires.
 
 The updater's own logs never touch the SD card either: it writes to
 `<fallback_log_dir>/stereorec-update.log` (RAM/tmpfs) and copies that file onto
 `<mount>/STEREOREC/update_logs/stereorec-update.log` at the end of every run if the USB
-drive is currently mounted — same wear-reduction goal as
+drive is mounted (after an update it waits up to 30 s for the drive to come back) — same wear-reduction goal as
 [Reducing SD-card wear](#reducing-sd-card-wear).
 
 **On-demand check.** Instead of waiting up to 5 minutes:
@@ -627,14 +641,18 @@ sudo systemctl disable --now stereorec-update-button.service   # if the button w
 `stereorec.service` restarts on its own (`Restart=always`) after any non-clean stop, so a
 watchdog timeout, an OOM kill, or an uncaught fatal exception never leaves the recorder down
 -- but by the time you notice the gap in session folders, the process that could explain *why*
-is already gone. `OnFailure=stereorec-failure-report@%n.service` (in `stereorec.service`, added
-alongside `Restart=always`) closes that gap: it fires on any stop where `Result != success` --
-**not** on a normal `systemctl stop`/SIGTERM shutdown, which exits 0 and isn't a "failure" --
-and runs `tools/log_failure_report.py` to snapshot the evidence before it ages out of the
+is already gone. `ExecStopPost=` in `stereorec.service` closes that gap: on any stop where
+systemd's result isn't `success` -- **not** on a normal `systemctl stop`/SIGTERM shutdown, which
+exits 0 -- it starts `stereorec-failure-report@<result>.service` in the background (so the restart
+isn't delayed). (`OnFailure=` would be the obvious choice, but systemd 252 on Bookworm skips it
+whenever `Restart=` is about to restart the service.) That unit
+runs `tools/log_failure_report.py` to snapshot the evidence before it ages out of the
 journal/kernel ring buffer:
 
-* `systemctl show` for the failed unit -- `Result` is the authoritative answer (`watchdog`,
-  `oom-kill`, `signal`, `exit-code`, ...), plus restart count and timestamps.
+* `Failure result:` at the top -- the authoritative answer (`watchdog`, `oom-kill`, `signal`,
+  `exit-code`, ...).
+* `systemctl show` for the unit -- restart count and timestamps. Its own `Result` may already say
+  `success`, because the service has usually restarted by then.
 * The last 200 `journalctl -u stereorec` lines -- both systemd's own lifecycle messages
   (e.g. `Watchdog timeout (limit 1min)!`) and the app's own log lines that made it to the
   journal (`StandardOutput=journal`), including the `camera_manager.py` breadcrumbs logged
@@ -647,16 +665,17 @@ journal/kernel ring buffer:
 
 Like the updater, it never touches the SD card: it writes to
 `<fallback_log_dir>/stereorec-failure_<unit>_<timestamp>.log` (RAM/tmpfs) and copies that file
-onto `<mount>/STEREOREC/failure_reports/` if the USB drive is mounted at the time.
+onto `<mount>/STEREOREC/failure_reports/` if the USB drive is mounted at the time. In a crash loop
+it writes at most 3 reports per cause every 10 minutes, and RAM keeps only the newest 20.
 
-If the report's `Result` is `start-limit-hit`, the report leads with a loud banner calling that
+If the failure result is `start-limit-hit`, the report leads with a loud banner calling that
 out specifically: it's the one `Result` where `Restart=always` has stopped mattering. systemd
 hit `StartLimitBurst` (too many failures in too short a window) and gave up on the unit entirely; it will sit stopped, LEDs dark,
 until someone runs `systemctl reset-failed stereorec && systemctl start stereorec` (or reboots)
 — unlike every other cause here, which self-heals. `stereorec.service` sets
 `StartLimitIntervalSec=0` so this shouldn't happen: systemd keeps restarting it however often it
-fails. Seeing it means the installed unit file is out of date (updates don't copy unit files;
-repeat Installation step 5).
+fails. Seeing it means the installed unit file is out of date (see *Service files* under
+[Auto-updating over Ethernet](#auto-updating-over-ethernet)).
 
 **Checking status:**
 ```bash
@@ -664,7 +683,7 @@ journalctl -u 'stereorec-failure-report@*' -e   # the report itself (also on the
 ls /run/stereorec/stereorec-failure_*.log       # or <USB>/STEREOREC/failure_reports/
 ```
 
-**The gap `OnFailure=` doesn't cover:** it fires once, when the failure happens. If nobody's
+**The gap failure reports don't cover:** one is written when the failure happens, and that's it. If nobody's
 watching the journal right then — or the failure is a `start-limit-hit` that nothing auto-heals
 — the recorder can sit down for a long time with only that one report to show for it.
 `systemd/stereorec-health-check.timer` runs `tools/check_service_health.py` every 5 minutes
@@ -1148,7 +1167,7 @@ overrides in this order (later wins):
 | `backup_usb_label` | `null` | Filesystem label of an optional backup drive (e.g. `"STEREOBAK"`), ranked right after `usb_label`. Must differ from `usb_label`. See [Backup drive failover](#backup-drive-failover). |
 | `use_any_usb_drive` | `true` | Also record to USB drives without one of the labels above, ranked after labelled drives by USB port. `false` = labelled drives only. |
 | `auto_mount_usb` | `true` | Mount USB drives that nothing else has mounted (needed on a headless Pi); unmounted on shutdown. |
-| `auto_mount_dir` | `"/media/stereorec"` | Where auto-mounted drives go, one folder per port. Never put this under `/run/stereorec`: systemd deletes that folder when the service stops. |
+| `auto_mount_dir` | `"/media/stereorec"` | Where auto-mounted drives go, one folder per port. Never put this under `/run/stereorec`: systemd manages that folder and may delete it when the service stops. |
 | `fsck_before_mount` | `true` | Before auto-mounting an ext2/3/4 drive flagged with filesystem errors, run `e2fsck -p` in the background; skip the drive if errors remain. Unflagged drives mount immediately. See [Auto-mounting the USB](#auto-mounting-the-usb). |
 | `usb_port_priority` | `[]` | USB port ids in priority order, e.g. `["2-1", "2-2"]` (find them with `tools/list_usb_drives.py`). Unlisted ports follow in port-number order. |
 | `mount_roots` | `("/media","/mnt","/run/media")` | Roots scanned to resolve the labelled mount. |
@@ -1286,8 +1305,8 @@ python3 -m unittest discover -s tests     # recovery logic, against fake hardwar
   # Within WatchdogSec (60s) systemd should kill + restart it.
   journalctl -u stereorec -e
   ```
-  Also confirm `stereorec-failure-report@stereorec.service` fired and its report shows
-  `Result=watchdog` -- see [Diagnosing watchdog/crash restarts](#diagnosing-watchdogcrash-restarts):
+  Also confirm `stereorec-failure-report@watchdog.service` ran and its report says
+  `Failure result: watchdog` -- see [Diagnosing watchdog/crash restarts](#diagnosing-watchdogcrash-restarts):
   ```bash
   journalctl -u 'stereorec-failure-report@*' -e
   ```
@@ -1320,12 +1339,14 @@ python3 -m unittest discover -s tests     # recovery logic, against fake hardwar
 * **Happy path:** push a trivial commit (e.g. a comment change) to the GitHub remote, then
   `sudo systemctl start stereorec-update.service` for an immediate check (or wait for the
   timer). Expect: pixel 0 turns the `led_update_color` cyan, `journalctl -u stereorec-update
-  -f` shows fetch → stop → pull → pip install → py_compile → start, `stereorec` restarts into
+  -f` shows the update found → service stopped → started → `Update applied successfully`, `stereorec` restarts into
   a new session, and `git -C /opt/stereorec log -1` shows the new commit.
 * **Rollback:** push a commit with a deliberate syntax error, trigger a check the same way.
-  Expect: the py_compile step fails, the log shows a rollback to the previous commit, and
-  `stereorec` restarts successfully anyway (`git -C /opt/stereorec log -1` shows the *old*
-  commit — confirms the rollback, not just a restart on broken code).
+  Expect: `py_compile failed`, then `recording was not interrupted`, and the recorder keeps
+  running the old commit. For the rollback itself, push a commit that compiles but can't start
+  (e.g. `import nonexistent` at the top of `stereorec/app.py`). Expect: `The new version doesn't
+  start`, a rollback (`git -C /opt/stereorec log -1` shows the *old* commit), recording again on
+  the old version, and `Not updating to ...` on later checks instead of another interruption.
 * **Button (if wired):** press the GPIO17 button and confirm the same check runs immediately
   (`journalctl -u stereorec-update -f`), and that a second press while one is already running
   doesn't start an overlapping run (`systemctl status stereorec-update.service` shows only one
@@ -1350,7 +1371,9 @@ before/without a USB drive, to RAM.
 
 `stereorec/logging_setup.py` implements three levers, all on by default:
 1. **`fallback_log_dir` defaults to `/run/stereorec`** — a tmpfs (RAM-backed) directory, not
-   the SD card. The systemd unit's `RuntimeDirectory=stereorec` creates it automatically.
+   the SD card. The systemd unit's `RuntimeDirectory=stereorec` creates it automatically,
+   and `RuntimeDirectoryPreserve=yes` keeps its contents when the service stops or restarts
+   (they're still lost on reboot).
 2. **`detach_fallback_when_usb_present: true`** (default) — once the USB log attaches
    (`attach_usb_log`), the RAM fallback handler is detached, so steady-state recording writes
    logs only to the USB drive; `detach_usb_log` reattaches the RAM fallback when the USB goes

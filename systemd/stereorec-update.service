@@ -9,8 +9,10 @@ ExecStart=/opt/stereorec/venv/bin/python /opt/stereorec/tools/check_for_update.p
 Environment=STEREOREC_CONFIG=/opt/stereorec/config.json
 StandardOutput=journal
 StandardError=journal
-# check_for_update.py's own subprocess timeouts (git pull 60s + pip install
-# 180s + py_compile 60s, plus the systemctl stop/start calls) can sum to well
+# The new version is checked while the recorder is recording: stay out of its way.
+Nice=10
+# check_for_update.py's own subprocess timeouts (pip install 180s + py_compile
+# 60s, plus git and the systemctl stop/start calls) can sum to well
 # over systemd's default oneshot TimeoutStartSec (~90s). Without a longer
 # limit here, systemd can kill this unit AFTER it stops stereorec but BEFORE
 # it restarts it -- leaving the recorder stopped indefinitely, since
@@ -18,4 +20,4 @@ StandardError=journal
 # another unit stopping it and never starting it back up. (check_for_update.py
 # also has its own SIGTERM safety net for this exact scenario -- see
 # _handle_termination -- but fixing the timeout here is the primary defense.)
-TimeoutStartSec=600
+TimeoutStartSec=1200

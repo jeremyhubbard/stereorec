@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """log_failure_report.py -- capture a diagnostic bundle when stereorec.service fails.
 
-Run by systemd/stereorec-failure-report@.service, which stereorec.service triggers
-via OnFailure= any time it stops with Result != success (watchdog timeout, OOM
+Run by systemd/stereorec-failure-report@.service, which stereorec.service starts
+from ExecStopPost= any time it stops with Result != success (watchdog timeout, OOM
 kill, an uncaught fatal exception exit, ...). Restart=always still brings the
 service back up on its own -- this runs alongside that restart, not instead of
 it, purely to capture *why* before the evidence ages out: by the time systemd
@@ -10,17 +10,23 @@ notices the failure the offending process is already gone (frozen or dead), so
 it can't log its own cause. Only systemd's own unit state and the journal/dmesg
 still have that context, and only briefly.
 
-Usage: log_failure_report.py <failed-unit-name>   (systemd passes %i automatically)
+Usage: log_failure_report.py <failed-unit-name> [result]
+
+``result`` is systemd's reason for the failure (watchdog, oom-kill, signal, ...).
+The unit file passes it because this runs while the service is restarting, and
+systemd resets the unit's own Result to "success" as soon as it starts again.
 """
 
 from __future__ import annotations
 
 import datetime
+import glob
 import logging
 import os
 import shutil
 import subprocess
 import sys
+from typing import Optional
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_DIR)
@@ -40,10 +46,12 @@ logger = logging.getLogger("log_failure_report")
 REPORT_SUBDIR = "failure_reports"
 JOURNAL_LINES = 200
 KERNEL_LOG_LINES = 60
+# Reports kept in fallback_log_dir. It's RAM, and it outlives service restarts.
+MAX_RAM_REPORTS = 20
 
 SYSTEMCTL_SHOW_PROPS = ",".join(
     [
-        "Result",  # the authoritative "why": success/watchdog/oom-kill/signal/exit-code/...
+        "Result",  # "success" again once the restart has begun
         "ActiveState",
         "SubState",
         "ExecMainStatus",
@@ -76,17 +84,19 @@ def _parse_systemctl_show(output: str) -> dict:
     return props
 
 
-def build_report(unit: str, config: Config) -> str:
+def build_report(unit: str, config: Config, result: Optional[str] = None) -> str:
     show_output = _run(["systemctl", "show", unit, "-p", SYSTEMCTL_SHOW_PROPS], timeout=10)
-    props = _parse_systemctl_show(show_output)
+    if result is None:
+        result = _parse_systemctl_show(show_output).get("Result", "unknown")
 
     lines = [
         f"=== StereoRec failure report: {unit} ===",
         f"Generated: {datetime.datetime.now().isoformat()}",
+        f"Failure result: {result}",
         "",
     ]
 
-    if props.get("Result") == "start-limit-hit":
+    if result == "start-limit-hit":
         # The one Result value that means Restart=always has stopped mattering:
         # systemd hit StartLimitBurst (too many failures in too short a window)
         # and gave up on this unit entirely -- it will NOT come back on its own,
@@ -103,7 +113,7 @@ def build_report(unit: str, config: Config) -> str:
         ]
 
     lines += [
-        "--- systemctl show (Result is the authoritative 'why') ---",
+        "--- systemctl show (may already describe the restarted service) ---",
         show_output,
         "",
         f"--- journalctl -u {unit} (last {JOURNAL_LINES} lines) ---",
@@ -141,7 +151,18 @@ def write_report(config: Config, unit: str, report: str) -> str:
     path = os.path.join(config.fallback_log_dir, filename)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(report)
+    _prune_reports(config.fallback_log_dir)
     return path
+
+
+def _prune_reports(directory: str) -> None:
+    reports = glob.glob(os.path.join(directory, "stereorec-failure_*.log"))
+    # The names end in a timestamp, so within a unit they sort oldest first.
+    for old in sorted(reports)[:-MAX_RAM_REPORTS]:
+        try:
+            os.unlink(old)
+        except OSError as exc:
+            logger.warning("Could not remove old report %s: %s", old, exc)
 
 
 def flush_to_usb(config: Config, src_path: str) -> None:
@@ -161,12 +182,13 @@ def main() -> int:
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     if len(sys.argv) < 2:
-        logger.error("Usage: log_failure_report.py <failed-unit-name>")
+        logger.error("Usage: log_failure_report.py <failed-unit-name> [result]")
         return 1
     unit = sys.argv[1]
+    result = sys.argv[2] if len(sys.argv) > 2 else None
 
     config = Config.load()
-    report = build_report(unit, config)
+    report = build_report(unit, config, result)
     # Also goes to the journal via StandardOutput=journal on the oneshot unit,
     # so it's visible even if the fallback_log_dir/USB write below fails.
     logger.info("Failure report for %s:\n%s", unit, report)
