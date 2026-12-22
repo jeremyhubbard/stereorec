@@ -305,6 +305,33 @@ class CameraOpenTest(unittest.TestCase):
         picam2.close.assert_called_once()
         self.assertIsNone(manager.picam2)
 
+    def test_both_eyes_are_recorded_whole(self):
+        whole = (0, 440, 4056, 2160)
+        for size, recorded in (
+            ((2028, 1080), (1920, 1080)),
+            ((1920, 1080), (1920, 1080)),
+            ((1332, 990), (1332, 990)),
+        ):
+            for area in (whole, mock.Mock(to_tuple=lambda: whole)):  # Picamera2's or libcamera's
+                picam2 = mock.MagicMock(sensor_modes=[])
+                picam2.camera_controls = {"ScalerCrop": ((0, 0, 64, 64), area, None)}
+                cls = mock.Mock(return_value=picam2)
+                cls.global_camera_info.return_value = [{}]
+                config = Config(frame_width=size[0], frame_height=size[1])
+                manager = camera_manager.CameraManager(config)
+                with mock.patch.object(camera_manager, "Picamera2", cls), mock.patch.object(
+                    camera_manager, "PICAMERA2_AVAILABLE", True
+                ):
+                    self.assertTrue(manager.open())
+                    manager.close()
+                picam2.create_video_configuration.assert_called_once_with(
+                    main={"size": recorded}, raw={"size": size}
+                )
+                picam2.set_controls.assert_called_once_with({"ScalerCrop": whole})
+                calls = [call[0] for call in picam2.method_calls]
+                self.assertLess(calls.index("configure"), calls.index("set_controls"))
+                self.assertLess(calls.index("set_controls"), calls.index("start"))
+
     def test_sensor_modes_are_read_on_the_first_open_only(self):
         modes = [{"size": (1332, 990)}, {"size": (2028, 1520)}]
         reads = mock.PropertyMock(return_value=modes)
@@ -320,8 +347,9 @@ class CameraOpenTest(unittest.TestCase):
         ):
             for _ in range(3):
                 self.assertTrue(manager.open())
-                requested = manager.picam2.create_video_configuration.call_args[1]["main"]
-                self.assertEqual(requested, {"size": (2028, 1520)})
+                requested = manager.picam2.create_video_configuration.call_args[1]
+                self.assertEqual(requested["raw"], {"size": (2028, 1520)})
+                self.assertEqual(requested["main"], {"size": (1920, 1080)})
                 manager.close()
         self.assertEqual(reads.call_count, 1)
 

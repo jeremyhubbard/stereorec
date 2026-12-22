@@ -31,7 +31,8 @@ required. On startup the camera manager logs the libcamera enumeration and the a
 `sensor_modes`, and **refuses to start** if more than one camera appears (the single-stream
 assumption would otherwise silently capture one sensor). The combined resolution comes from
 `frame_width`/`frame_height` in `config.py` (default `2028x1080`) or, preferably, an
-exact advertised mode pinned via `sensor_mode_index` — see *Camera setup* below.
+exact advertised mode pinned via `sensor_mode_index` — see *Camera setup* below. That is the camera's
+side; the recorder shrinks the picture to at most `1920x1080` for the encoder, with both eyes whole.
 
 ### Continuous recording (one-or-more files per session)
 Recording writes a **continuous video file**, directly into the session directory on the
@@ -228,6 +229,7 @@ stereorec/                       # /opt/stereorec on the Pi
 ├── config.example.json
 ├── requirements.txt
 ├── SupportedResolutions.txt # sensor modes this HAT reports
+├── TODO.md                  # planned features and open checks
 └── README_pi4.md
 ```
 
@@ -774,23 +776,23 @@ the combiner is cropping to widescreen by design.
 **In practice, on this HAT the ArduChip reports combined frames anamorphically** — packed
 into a standard single-sensor-shaped mode (e.g. `2028×1520`, itself 4:3) rather than a
 visibly wide one; see the next section. The recorder makes no attempt to correct this live:
-it records the raw captured frame as-is (see *Continuous recording* above), and correction is
-a deliberate **offline** step run afterward on the recorded file:
+it only shrinks the frame to `1920×1080` for the encoder, and correction is a deliberate
+**offline** step run afterward on the recorded file:
 
 ```bash
 python3 tools/correct_aspect.py /media/pi/STEREOREC/<session>/video.ts
-# or with an explicit target width / squeeze factor:
-python3 tools/correct_aspect.py <video> --target-width 5404
+# a recording from before the recorder shrank the frame (its right eye is cut off):
 python3 tools/correct_aspect.py <video> --squeeze 2.665
+# or with an explicit target width:
+python3 tools/correct_aspect.py <video> --target-width 5404
 ```
 
 It stretches the frame's width via ffmpeg's `scale` filter (re-encoding, since the geometry
 changes) to un-squeeze the two eyes back to their correct proportions. The default squeeze
-factor (`2.665`) was empirically validated for a `2028×1520` capture correcting to
-`5404×1520`; recompute it for your own captured size/HAT if different. Doing this live during
-recording was deliberately ruled out: it would add a per-frame resize cost and move the
-encoder off the sensor-mode-matched resolutions the hardware-encoder throughput table below
-is based on.
+factor (`2.815`) is for the `2028×1080` mode recorded at `1920×1080`. It comes from `2.665`, which was
+empirically validated for a `2028×1520` capture correcting to `5404×1520`, times `2028 / 1920`.
+Recompute it for your own mode/HAT if different: the `2028×1520` mode is also recorded at
+`1920×1080`, so it needs `2.0`. Doing this live isn't possible: the encoder takes at most 1920 columns.
 
 > **No automated aspect-ratio self-check.** An earlier design of this recorder warned
 > automatically when the captured frame looked "too narrow" to be a combined stereo pair,
@@ -860,13 +862,13 @@ are clamped.
 > so verify your playback/merge chain.
 
 ### Testing frame sizes
-**The Pi 4's H.264 encoder takes at most 1920×1920.** It doesn't refuse a wider frame: it drops
-everything past column 1920. At `2028` wide that's the outer 108 columns of the right eye, and the
-recorder's log still says `2028`. Check the file itself with `ffprobe`.
+**The Pi 4's H.264 encoder takes at most 1920 columns.** It doesn't refuse a wider frame: it drops
+everything past column 1920. At `2028` wide that's the outer 108 columns of the right eye.
 
-**Frames with more than about 1152 rows are refused** (at 1920 wide) with Picamera2's usual settings:
-the encoder doesn't start at all. The likely reason is the H.264 level that Picamera2 asks for (4.2).
-The test below also tries taller frames at level 5.1.
+**Frames with more than 1088 rows are damaged** (measured at 1920 wide). The encoder accepts 1152 rows,
+and even 1520 at level 5.1, without an error, but everything below about row 1100 comes out as garbage.
+So `1920×1080` is the largest size that records both eyes whole. The recorder shrinks the picture of any
+larger camera mode to that. The test below checks this by decoding every clip.
 
 `tools/test_frame_size.py` records a short clip at several sizes that fit, with both eyes squeezed
 in whole, reports what was really saved, and names the best one: the most of the scene, then the
@@ -1214,7 +1216,7 @@ overrides in this order (later wins):
 **Camera / encoder**
 | Field | Default | Purpose |
 |---|---|---|
-| `frame_width` / `frame_height` | `2028` / `1080` | Combined capture size. Should match a real advertised sensor mode (on this HAT, typically one of the anamorphic 4:3 modes — see *Camera setup*). |
+| `frame_width` / `frame_height` | `2028` / `1080` | Combined size the camera delivers. Recorded at `1920×1080` at most. Should match a real advertised sensor mode (on this HAT, typically one of the anamorphic 4:3 modes — see *Camera setup*). |
 | `framerate` | `30` | **No effect yet:** it isn't passed to the camera, so recording is always 30 fps. |
 | `bitrate` | `12000000` | H.264 target bitrate (bits/sec). |
 | `keyframe_interval_frames` | `30` | Encoder `iperiod`; one IDR/sec keeps the stream seekable. |
@@ -1548,7 +1550,7 @@ footage. Worth deciding explicitly rather than adopting by default.
   fresh session folder; previous sessions are left intact, never resumed into.
 * **Runs as root.** The systemd unit has no `User=` directive, so the service runs as root —
   required for the NeoPixel `rpi_ws281x` PWM/DMA backend and for reliable camera/GPIO access.
-* **Anamorphic capture.** The recorder writes the raw ArduChip frame as captured, without
+* **Anamorphic capture.** The recorder writes the ArduChip frame shrunk to `1920×1080`, without
   live aspect-ratio correction; see *Getting each eye undistorted* and `tools/correct_aspect.py`
   if the footage needs to be un-squeezed afterward.
 * **Thermal safe-stop is footage-preserving but not seamless.** A sustained danger-zone

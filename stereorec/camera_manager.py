@@ -7,9 +7,9 @@ Note on aspect ratio: on this HAT, the ArduChip packs both stereo eyes
 anamorphically into a standard single-sensor-shaped frame (e.g. 2028x1520,
 itself 4:3) rather than reporting a visibly wide combined frame -- so there is
 no reliable width:height self-check that distinguishes "combiner active" from
-"combiner inactive" here. The recorder therefore just records the raw captured
-frame as-is; unsqueezing each eye back to its correct proportions is a
-deliberate offline step (see tools/correct_aspect.py), not something done live.
+"combiner inactive" here. The recorder only shrinks the frame to what the encoder
+can take; unsqueezing each eye back to its correct proportions is a deliberate
+offline step (see tools/correct_aspect.py), not something done live.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Tuple
 
 from stereorec.config import Config
 
@@ -30,6 +30,11 @@ logger = logging.getLogger(__name__)
 # journal around a stall.
 SLOW_CLOSE_WARN_S = 1.0
 
+# The largest frame the Pi 4's H.264 encoder records whole. It accepts larger ones
+# without an error, but drops the columns past 1920 (part of the right eye) and turns
+# the rows past 1088 into garbage. Both measured with tools/test_frame_size.py.
+MAX_ENCODED_SIZE = (1920, 1080)
+
 try:
     from picamera2 import Picamera2
 
@@ -37,6 +42,20 @@ try:
 except ImportError:
     Picamera2 = None  # type: ignore[assignment]
     PICAMERA2_AVAILABLE = False
+
+
+def encoded_size(size: Tuple[int, int]) -> Tuple[int, int]:
+    """The frame size to record for a camera mode of this size."""
+    return min(size[0], MAX_ENCODED_SIZE[0]), min(size[1], MAX_ENCODED_SIZE[1])
+
+
+def rectangle(value) -> Optional[List[int]]:
+    """A crop as [x, y, width, height]. libcamera and Picamera2 use different types."""
+    if value is None:
+        return None
+    if hasattr(value, "to_tuple"):
+        value = value.to_tuple()
+    return [int(v) for v in value]
 
 
 class CameraManager:
@@ -106,19 +125,28 @@ class CameraManager:
                     logger.info("sensor_modes[%d]: %s", i, mode)
 
             if self.config.sensor_mode_index is not None:
-                mode = self._sensor_modes[self.config.sensor_mode_index]
-                size = mode["size"]
-                video_config = self.picam2.create_video_configuration(
-                    main={"size": size}, raw={"size": size}
-                )
+                size = tuple(self._sensor_modes[self.config.sensor_mode_index]["size"])
             else:
                 size = (self.config.frame_width, self.config.frame_height)
-                video_config = self.picam2.create_video_configuration(main={"size": size})
+            video_config = self.picam2.create_video_configuration(
+                main={"size": encoded_size(size)}, raw={"size": size}
+            )
 
             logger.info("Configuring camera...")
             self.picam2.configure(video_config)
+            # By default libcamera keeps the picture's shape by cutting off its sides,
+            # which are the outer edges of both eyes. Squeeze the whole picture in instead.
+            limits = self.picam2.camera_controls.get("ScalerCrop")  # (min, max, default)
+            whole = rectangle(limits[1]) if limits else None
+            if whole:
+                self.picam2.set_controls({"ScalerCrop": tuple(whole)})
+            else:
+                logger.warning("The camera doesn't report its full picture -- the sides may be cut")
             logger.info(
-                "Configured capture size: %s (recorded as-is, raw)", video_config["main"]["size"]
+                "Camera mode %s, recorded as %s, using sensor area %s",
+                video_config["raw"]["size"],
+                video_config["main"]["size"],
+                whole,
             )
 
             self.picam2.pre_callback = self._pre_callback

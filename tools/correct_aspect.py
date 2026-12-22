@@ -3,19 +3,20 @@
 
 On this HAT, both stereo eyes are packed anamorphically into a standard
 single-sensor-shaped frame (e.g. 2028x1520, itself 4:3) rather than a visibly
-wide combined frame. StereoRec records that raw frame as-is; this script
-un-squeezes it afterward by stretching its width, matching the correction
-empirically validated during bring-up (2028x1520 -> 5404x1520).
+wide combined frame. StereoRec shrinks that frame to 1920x1080 for the encoder;
+this script un-squeezes it afterward by stretching its width, matching the
+correction empirically validated during bring-up (2028x1520 -> 5404x1520).
 
 This is a deliberate offline/post-processing step -- doing it live during
-recording would add a per-frame resize cost and move the encoder off the
-sensor-mode-matched resolutions the Pi 4 hardware-encoder throughput numbers
-in README_pi4.md are based on.
+recording isn't possible: the Pi 4's encoder takes at most 1920 columns.
+
+Recordings made before the recorder shrank the frame are also 1920x1080, but there
+the encoder had cut off the right edge instead. They need --squeeze 2.665.
 
 Usage:
     python3 correct_aspect.py video.ts
     python3 correct_aspect.py video.ts -o corrected.mp4
-    python3 correct_aspect.py video.ts --squeeze 2.665
+    python3 correct_aspect.py old_video.ts --squeeze 2.665
     python3 correct_aspect.py video.ts --target-width 5404
 """
 
@@ -29,7 +30,9 @@ import subprocess
 import sys
 from typing import Tuple
 
-DEFAULT_SQUEEZE = 2.665  # empirically validated for 2028x1520 -> 5404x1520
+# 2.665 was empirically validated on 2028 columns (-> 5404). The recorder now shrinks
+# those to 1920, so they need stretching by 2028/1920 more to reach the same width.
+DEFAULT_SQUEEZE = 2.815
 
 
 def eprint(*args) -> None:
@@ -118,6 +121,8 @@ def main() -> int:
         "-fflags", "+genpts", output,
     ]
     print(f"Source: {width}x{height}  ->  corrected: {target_width}x{height}")
+    if args.squeeze is None and args.target_width is None:
+        print("If the right eye is cut off, this is an older recording: use --squeeze 2.665")
     eprint("Running:", " ".join(cmd))
     result = subprocess.run(cmd)
     if result.returncode == 0:

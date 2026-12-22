@@ -51,6 +51,7 @@ CHUNK = 64 * 1024
 BURST_MB = 256
 BURST_MAX_S = 30.0  # a slow drive doesn't need the whole BURST_MB to be measured
 BURST_STEP = 4 * 2**20
+DECODE_S = 30.0  # of each real recording; decoding all of it would take the Pi minutes
 PAUSE_S = 0.25  # a write that takes longer counts as a pause
 DRIVES_WAIT_S = 8.0
 NAMED_DRIVES_WAIT_S = 30.0  # one may need a filesystem check first
@@ -208,7 +209,9 @@ def check_session(session: str, stopped_at: float) -> dict:
     files = {}
     for name in state["video_files"]:
         try:
-            files[name] = test_frame_size.probe(os.path.join(session, name))
+            path = os.path.join(session, name)
+            files[name] = test_frame_size.probe(path)
+            files[name]["damaged_frames"] = test_frame_size.damaged_frames(path, DECODE_S)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             files[name] = {"error": str(exc)}
 

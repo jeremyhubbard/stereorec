@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -289,7 +290,8 @@ class UpdateLogTest(unittest.TestCase):
 
 class CorrectAspectTest(unittest.TestCase):
     def test_width_is_even_and_matches_the_validated_size(self):
-        self.assertEqual(correct_aspect.corrected_width(2028, correct_aspect.DEFAULT_SQUEEZE), 5404)
+        self.assertEqual(correct_aspect.corrected_width(1920, correct_aspect.DEFAULT_SQUEEZE), 5404)
+        self.assertEqual(correct_aspect.corrected_width(2028, 2.665), 5404)
         for width in range(1000, 1100):
             self.assertEqual(correct_aspect.corrected_width(width, 2.665) % 2, 0)
 
@@ -301,6 +303,7 @@ class FrameSizeTest(unittest.TestCase):
         "crop": [0, 0, 4056, 3040],
         "full_crop": [0, 0, 4056, 3040],
         "fps": 29.97,
+        "damaged_frames": 0,
     }
 
     def problems(self, name="full_view", **changes):
@@ -316,21 +319,41 @@ class FrameSizeTest(unittest.TestCase):
             ({"sensor_size": [1332, 990]}, "mode"),
             ({"crop": [100, 0, 3800, 3040]}, "only 3800x3040"),
             ({"fps": 22.0}, "22.0 fps"),
+            ({"damaged_frames": 33}, "33 frames"),
             ({"error": "RuntimeError: no memory"}, "no memory"),
         ):
             found = self.problems(**changes)
             self.assertEqual(len(found), 1, found)
             self.assertIn(text, found[0])
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_damaged_picture_is_found(self):
+        with tempfile.TemporaryDirectory() as out:
+            clip = os.path.join(out, "clip.h264")
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:d=1"]
+                + ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "1", clip],
+                check=True,
+            )
+            self.assertEqual(frame_size.damaged_frames(clip), 0)
+            with open(clip, "r+b") as fh:
+                fh.seek(os.path.getsize(clip) // 2)
+                fh.write(b"\xa7" * 400)
+            self.assertGreater(frame_size.damaged_frames(clip), 0)
+            with open(clip, "wb"):
+                pass
+            with self.assertRaises(ValueError):
+                frame_size.damaged_frames(clip)
+
     def test_only_the_current_size_exceeds_the_encoder(self):
         too_big = [c.name for c in frame_size.CANDIDATES if max(c.size) > 1920]
-        self.assertEqual(too_big, ["current"])
+        self.assertEqual(too_big, ["too_wide"])
         tall = [c.name for c in frame_size.CANDIDATES if c.needs_higher_level]
         self.assertEqual(tall, ["full_view", "full_view_max"])
 
     def test_best_is_the_widest_view_then_the_most_detail(self):
         results = {
-            "current": {**self.GOOD, "encoded_size": [1920, 1080], "sensor_size": [2028, 1080]},
+            "too_wide": {**self.GOOD, "encoded_size": [1920, 1080], "sensor_size": [2028, 1080]},
             "same_view": {
                 **self.GOOD,
                 "encoded_size": [1920, 1080],
@@ -346,7 +369,7 @@ class FrameSizeTest(unittest.TestCase):
         self.assertEqual(frame_size.best(results).name, "full_view")
         results["full_view"] = {"error": "no memory"}
         self.assertEqual(frame_size.best(results).name, "same_view")
-        self.assertIsNone(frame_size.best({"current": results["current"]}))
+        self.assertIsNone(frame_size.best({"too_wide": results["too_wide"]}))
 
     def test_tall_frames_ask_for_level_5_1(self):
         applied = []
@@ -414,6 +437,7 @@ class FrameSizeTest(unittest.TestCase):
             cpu_times=lambda: (1, 2),
             probe=lambda path: dict(probed),
             similarity=lambda *args: 0.98,
+            damaged_frames=lambda path: 0,
             DriveWriter=lambda path, pool: writer,
             SETTLE_S=0,
             make_encoder=encoder,
@@ -432,7 +456,7 @@ class FrameSizeTest(unittest.TestCase):
             picam2 = mock.MagicMock()
             picam2.configure.side_effect = [RuntimeError("no memory"), None, None, None, None]
             results = self.run_tool(out, picam2)
-        self.assertIn("no memory", results["current"]["error"])
+        self.assertIn("no memory", results["too_wide"]["error"])
         self.assertEqual([r["error"] for r in results.values() if "error" in r][1:], [])
         self.assertEqual(picam2.close.call_count, 5)
         self.assertEqual(picam2.set_controls.call_args[0][0], {"ScalerCrop": (0, 0, 4056, 3040)})
@@ -469,7 +493,9 @@ class HardwareTest(unittest.TestCase):
             )
         self.assertEqual(hardware_test.newest_session({"A": self.dir}, 0), session)
         stopped = time.mktime((2026, 12, 21, 23, 1, 0, 0, 0, -1))
-        with mock.patch.object(frame_size, "probe", return_value={"duration_s": 50.0}):
+        with mock.patch.object(
+            frame_size, "probe", return_value={"duration_s": 50.0}
+        ), mock.patch.object(frame_size, "damaged_frames", return_value=0):
             result = hardware_test.check_session(session, stopped)
         self.assertEqual(result["missing_at_the_end_s"], 10.0)
         self.assertEqual(len(result["problems_logged"]), 1)

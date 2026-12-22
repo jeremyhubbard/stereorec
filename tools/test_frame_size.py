@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Record a short clip at several frame sizes and report what each one really gives.
 
-The Pi 4's H.264 encoder takes frames of at most 1920x1920. It doesn't refuse a
-wider one: it silently drops everything past column 1920, which is the outer edge of
-the right eye. Each candidate here (except "current") has the camera's image
-processor shrink the picture to fit instead, so both eyes stay whole.
+The Pi 4's H.264 encoder handles frames of at most 1920x1088. It doesn't refuse a
+larger one: it silently drops everything past column 1920, which is the outer edge of
+the right eye, and turns everything below row 1088 or so into garbage. The recorder
+therefore has the camera's image processor shrink the picture to 1920x1080, and every
+candidate here except "too_wide" does the same at its own size.
 
 Stop the recorder first; the camera can only be used by one program:
 
@@ -36,6 +37,7 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_DIR)
 
 from stereorec import audio  # noqa: E402
+from stereorec.camera_manager import rectangle  # noqa: E402
 from stereorec.config import Config  # noqa: E402
 from stereorec.drive_writer import BufferPool, DriveWriter  # noqa: E402
 from stereorec.usb_manager import resolve_mount  # noqa: E402
@@ -73,8 +75,8 @@ class Candidate:
 
 
 CANDIDATES = (
-    Candidate("current", (2028, 1080), (2028, 1080), False, "what the recorder does now"),
-    Candidate("same_view", (1920, 1080), (2028, 1080), True, "current height, both eyes whole"),
+    Candidate("too_wide", (2028, 1080), (2028, 1080), False, "what the recorder did before"),
+    Candidate("same_view", (1920, 1080), (2028, 1080), True, "what the recorder does now"),
     Candidate("full_view_low", (1920, 1152), (2028, 1520), True, "full height, squeezed to fit"),
     Candidate("full_view", (1920, 1440), (2028, 1520), True, "full height, evenly scaled"),
     Candidate("full_view_max", (1920, 1520), (2028, 1520), True, "full height, every row kept"),
@@ -117,6 +119,26 @@ def probe(path: str) -> dict:
             if gap > VISIBLE_GAP_S
         ],
     }
+
+
+def damaged_frames(path: str, seconds: Optional[float] = None) -> int:
+    """How many frames can't be decoded properly, in the whole file or its first seconds.
+
+    The Pi 4's encoder accepts frames taller than 1088 rows without an error, but
+    everything below that comes out as garbage.
+    """
+    limit = ["-t", str(seconds)] if seconds else []
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", *limit, "-i", path]
+        + ["-map", "0:v:0", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=300,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"can't decode {path}: {result.stderr.strip()[-200:]}")
+    return result.stderr.count("error while decoding")
 
 
 def similarity(clip: str, still: str, size: List[int], at_s: float) -> Optional[float]:
@@ -168,18 +190,11 @@ def problems(candidate: Candidate, result: dict) -> List[str]:
     # The crop is rounded to whole pixels, so allow a little.
     if crop and full and (crop[2] < full[2] * 0.99 or crop[3] < full[3] * 0.99):
         found.append(f"only {crop[2]}x{crop[3]} of the sensor's {full[2]}x{full[3]} is used")
+    if result["damaged_frames"]:
+        found.append(f"the picture is damaged: {result['damaged_frames']} frames don't decode")
     if result["fps"] < MIN_FPS:
         found.append(f"only {result['fps']} fps")
     return found
-
-
-def _rectangle(value) -> Optional[List[int]]:
-    """A crop as [x, y, width, height]. libcamera and Picamera2 use different types."""
-    if value is None:
-        return None
-    if hasattr(value, "to_tuple"):
-        value = value.to_tuple()
-    return [int(v) for v in value]
 
 
 def make_encoder(candidate: Candidate, config: Config):
@@ -222,7 +237,7 @@ def record(candidate: Candidate, config: Config, out_dir: str, seconds: float) -
                 sensor={"output_size": candidate.mode, "bit_depth": 12},
             )
         )
-        full_crop = _rectangle(picam2.camera_controls["ScalerCrop"][1])  # (min, max, default)
+        full_crop = rectangle(picam2.camera_controls["ScalerCrop"][1])  # (min, max, default)
         if candidate.whole_mode and full_crop:
             picam2.set_controls({"ScalerCrop": tuple(full_crop)})
         picam2.start()
@@ -257,9 +272,10 @@ def record(candidate: Candidate, config: Config, out_dir: str, seconds: float) -
         still = os.path.join(out_dir, f"{candidate.name}_before_encoder.png")
         return {
             **clip,
+            "damaged_frames": damaged_frames(path),
             "similarity": similarity(path, still, clip["encoded_size"], seconds / 2),
             "sensor_size": sensor_size,
-            "crop": _rectangle(metadata.get("ScalerCrop")),
+            "crop": rectangle(metadata.get("ScalerCrop")),
             "full_crop": full_crop,
             "cpu_percent": round(100 * (busy_end - busy) / max(1, total_end - total)),
             "temp_c": round(temp, 1) if temp is not None else None,

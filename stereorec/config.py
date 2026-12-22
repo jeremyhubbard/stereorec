@@ -132,8 +132,8 @@ class Config:
 
     # Camera / encoder
     # A real mode of the IMX477 stereo HAT that is known to record on the Pi 4, so a
-    # missing or broken config file still gives usable footage. The Pi 4's encoder
-    # rejects taller frames with Picamera2's settings.
+    # missing or broken config file still gives usable footage. This is the camera's
+    # side: the picture is recorded at 1920x1080 at most (camera_manager.encoded_size).
     frame_width: int = 2028
     frame_height: int = 1080
     framerate: int = 30
