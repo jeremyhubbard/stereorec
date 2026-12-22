@@ -46,15 +46,9 @@ def watchdog_ping() -> bool:
     return notify("WATCHDOG=1")
 
 
-def watchdog_interval_s() -> Optional[float]:
-    """Half of WATCHDOG_USEC (systemd's own recommended ping cadence), or None."""
-    raw = os.environ.get("WATCHDOG_USEC")
-    if not raw:
-        return None
+def watchdog_enabled() -> bool:
+    """True if systemd is expecting watchdog pings (WatchdogSec= is set)."""
     try:
-        microseconds = int(raw)
+        return int(os.environ.get("WATCHDOG_USEC", "0")) > 0
     except ValueError:
-        return None
-    if microseconds <= 0:
-        return None
-    return (microseconds / 1_000_000.0) / 2.0
+        return False

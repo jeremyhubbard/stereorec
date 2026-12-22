@@ -72,7 +72,7 @@ class RecorderApp:
         self._no_room_warned = False
         self._restart_attempts = 0
         self._last_recovery_attempt = 0.0
-        self._last_watchdog_ping = 0.0
+        self._last_tick_failed = False
 
         self._pending_lock = threading.Lock()
         self._stall_pending = False
@@ -109,7 +109,9 @@ class RecorderApp:
                 start = time.monotonic()
                 try:
                     self._tick()
+                    self._last_tick_failed = False
                 except Exception:
+                    self._last_tick_failed = True
                     logger.exception("Tick failed -- continuing")
                 elapsed = time.monotonic() - start
                 time.sleep(max(0.0, self.config.main_loop_interval_s - elapsed))
@@ -170,6 +172,7 @@ class RecorderApp:
             self._log_kernel_log_tail()
             self._schedule_followup_journal_capture()
 
+        self._recovery_step_done()
         self._ensure_stopped()
         self._set_state(State.RECOVERING)
 
@@ -261,13 +264,20 @@ class RecorderApp:
         self._ensure_recording()
 
     def _pet_watchdog(self) -> None:
-        interval = sd_notify.watchdog_interval_s()
-        if interval is None:
-            return
-        now = time.monotonic()
-        if now - self._last_watchdog_ping >= interval:
+        if sd_notify.watchdog_enabled():
             sd_notify.watchdog_ping()
-            self._last_watchdog_ping = now
+
+    def _recovery_step_done(self) -> None:
+        """Ping the watchdog between the slow steps of a stop/restart.
+
+        Each step (closing the camera, opening it, finalizing a file) can take
+        many seconds. Added up they can exceed WatchdogSec, and systemd would
+        kill a recovery that was going fine. A step that truly hangs still
+        stops the pings. So does a tick that keeps failing: only a completed
+        tick pings again.
+        """
+        if not self._last_tick_failed:
+            self._pet_watchdog()
 
     # -- pipeline control --------------------------------------------------
 
@@ -281,7 +291,9 @@ class RecorderApp:
         self._last_recovery_attempt = now
 
         if self.camera_manager.picam2 is None:
-            if not self.camera_manager.open():
+            opened = self.camera_manager.open()
+            self._recovery_step_done()
+            if not opened:
                 self._register_restart_failure()
                 return
 
@@ -309,11 +321,22 @@ class RecorderApp:
             self._set_state(State.RECOVERING)
 
     def _ensure_stopped(self) -> None:
+        if not self.recorder.is_recording and self.camera_manager.picam2 is None:
+            return
         if self.recorder.is_recording:
             self.camera_manager.prepare_to_stop()
             self.recorder.stop(self.state_manager)
+            self._recovery_step_done()
         if self.camera_manager.picam2 is not None:
             self.camera_manager.close()
+            self._recovery_step_done()
+        # The monitor threads have stopped. Anything they flagged during the
+        # teardown was about the pipeline that's now gone; left pending, it
+        # would stop the next recording on the next tick.
+        with self._pending_lock:
+            self._stall_pending = False
+            self._fault_pending = False
+            self._fault_reason = None
 
     # -- USB drives: primary/backup failover -------------------------------
 

@@ -6,8 +6,8 @@ audio and video land in one file with one set of timestamps.
 
 Picamera2's own ``FfmpegOutput(audio=True)`` hard-codes ``-f pulse``, which
 needs a PulseAudio/PipeWire user session -- something a headless root systemd
-service doesn't have. ``AlsaFfmpegOutput`` below is the same output, but reads
-the microphone directly from ALSA instead.
+service doesn't have. ``RecorderFfmpegOutput`` below reads the microphone directly
+from ALSA instead. It also handles video-only recordings.
 
 Like the camera code, nothing here may crash the process: no microphone, no
 ALSA, or no Picamera2 just means "record without audio".
@@ -21,7 +21,7 @@ import os
 import re
 import signal
 import subprocess
-from typing import Optional
+from typing import List, Optional
 
 from stereorec.config import Config
 
@@ -36,8 +36,11 @@ _CARD_ID_RE = re.compile(r"CARD=([^,]+)")
 # With a live audio input ffmpeg never reaches EOF on its own, so it is always
 # terminated (SIGTERM -> clean trailer/flush) once this expires.
 _AUDIO_STOP_GRACE_S = 2.0
-# How long to wait after that SIGTERM for ffmpeg to write its trailer and exit.
-_AUDIO_EXIT_WAIT_S = 5.0
+# Without audio, ffmpeg exits by itself at end of video; this only bounds the wait
+# if the drive hangs.
+_VIDEO_STOP_GRACE_S = 10.0
+# How long to wait after SIGTERM (and then after SIGKILL) for ffmpeg to exit.
+_EXIT_WAIT_S = 5.0
 
 try:
     from picamera2.outputs import FfmpegOutput
@@ -113,84 +116,107 @@ def _kill_with_parent() -> None:
         pass
 
 
-class AlsaFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
-    """Picamera2 FfmpegOutput that muxes in audio from an ALSA device.
+class RecorderFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
+    """Picamera2 FfmpegOutput with its own start()/stop(), with or without ALSA audio.
 
-    Reuses FfmpegOutput's stop()/outputframe(); only the ffmpeg command line
-    in start() differs (``-f alsa`` instead of ``-f pulse``).
+    Only outputframe() is reused. The stock class falls short in ways that matter here:
+
+    * It splits its output string on whitespace, so a drive mounted at e.g.
+      "/media/pi/MY USB" can never be recorded to. ``output_args`` is a list.
+    * Up to v0.3.34 it drops its ffmpeg reference as soon as a write fails, which
+      hides the exit from the recorder's monitor. ``process`` keeps it until stop().
+    * Its video-only stop() waits for ffmpeg forever, so a hung drive would hang
+      the orchestrator.
+    * Its audio input is hard-coded to PulseAudio (see the module docstring).
     """
 
-    def __init__(self, output_spec: str, device: str, config: Config):
-        super().__init__(
-            output_spec,
-            audio=True,
-            audio_device=device,
-            audio_sync=config.audio_sync_s,
-            audio_samplerate=config.audio_samplerate,
-            audio_codec=config.audio_codec,
-            audio_bitrate=config.audio_bitrate,
-        )
-        self.audio_channels = config.audio_channels
-        self.timeout = _AUDIO_STOP_GRACE_S
+    def __init__(self, output_args: List[str], device: Optional[str], config: Config):
+        super().__init__(" ".join(output_args))
+        self.output_args = list(output_args)
+        self.device = device
+        self.config = config
+        self.process: Optional[subprocess.Popen] = None
 
-    def start(self) -> None:
+    def command(self) -> List[str]:
+        config = self.config
+        audio_input: List[str] = []
+        audio_codec: List[str] = []
         # fmt: off
-        audio_input = [
-            "-itsoffset", str(self.audio_sync),
-            "-f", "alsa",
-            "-sample_rate", str(self.audio_samplerate),
-            "-channels", str(self.audio_channels),
-            "-thread_queue_size", "1024",
-            "-i", self.audio_device,
-        ]
+        if self.device is not None:
+            audio_input = [
+                "-itsoffset", str(config.audio_sync_s),
+                "-f", "alsa",
+                "-sample_rate", str(config.audio_samplerate),
+                "-channels", str(config.audio_channels),
+                "-thread_queue_size", "1024",
+                "-i", self.device,
+            ]
+            audio_codec = ["-c:a", config.audio_codec, "-b:a", str(config.audio_bitrate)]
         video_input = [
             "-use_wallclock_as_timestamps", "1",
             "-thread_queue_size", "64",
             "-i", "-",
         ]
-        codecs = [
-            "-c:a", self.audio_codec, "-b:a", str(self.audio_bitrate),
-            "-c:v", "copy",
-        ]
         # fmt: on
-        command = (
+        return (
             ["ffmpeg", "-loglevel", "warning", "-y"]
             + audio_input
             + video_input
-            + codecs
-            + self.output_filename.split()
+            + audio_codec
+            + ["-c:v", "copy"]
+            + self.output_args
         )
-        logger.debug("ffmpeg command: %s", " ".join(command))
-        self.ffmpeg = subprocess.Popen(
+
+    def start(self) -> None:
+        command = self.command()
+        logger.debug("ffmpeg command: %s", command)
+        self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, preexec_fn=_kill_with_parent
         )
-        # Skip FfmpegOutput.start() (it would launch its own pulse ffmpeg);
-        # the base Output.start() just flips the recording flag.
+        self.ffmpeg = self.process  # what the inherited outputframe() writes to
+        # Skip FfmpegOutput.start() (it would launch its own ffmpeg); the base
+        # Output.start() just flips the recording flag.
         Output.start(self)
 
     def stop(self) -> None:
-        # FfmpegOutput.stop() SIGTERMs ffmpeg but doesn't wait for it to exit.
-        # Wait here, so the microphone is released before recovery starts the
-        # next file, which would otherwise fail with "device busy".
-        proc = self.ffmpeg
-        super().stop()
+        """Finalize the file. Returns once ffmpeg has exited, in bounded time.
+
+        Waiting for the exit also means the microphone is released before
+        recovery starts the next file, which would otherwise find it busy.
+        """
+        Output.stop(self)
+        proc, self.process = self.process, None
+        self.ffmpeg = None
         if proc is None:
             return
         try:
-            proc.wait(timeout=_AUDIO_EXIT_WAIT_S)
+            proc.stdin.close()  # end of the video stream
+        except OSError:
+            pass  # ffmpeg already exited
+        grace = _AUDIO_STOP_GRACE_S if self.device is not None else _VIDEO_STOP_GRACE_S
+        try:
+            proc.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            if self.device is None:
+                logger.warning("ffmpeg still running %.0fs after end of video", grace)
+        proc.terminate()  # ffmpeg still writes a clean trailer on SIGTERM
+        try:
+            proc.wait(timeout=_EXIT_WAIT_S)
+            return
         except subprocess.TimeoutExpired:
             logger.warning("ffmpeg did not exit after SIGTERM -- killing it")
-            try:
-                proc.kill()
-                proc.wait(timeout=_AUDIO_EXIT_WAIT_S)
-            except Exception:
-                pass
+        proc.kill()
+        try:
+            proc.wait(timeout=_EXIT_WAIT_S)
+        except subprocess.TimeoutExpired:
+            logger.error("ffmpeg is still running after SIGKILL (stuck on a dead drive?)")
 
 
-def make_output(output_spec: str, device: Optional[str], config: Config):
+def make_output(
+    output_args: List[str], device: Optional[str], config: Config
+) -> RecorderFfmpegOutput:
     """Build the Picamera2 output: with audio if a device was found, else video-only."""
-    if device is not None and _PICAMERA2_OUTPUTS_AVAILABLE:
-        return AlsaFfmpegOutput(output_spec, device, config)
-    from picamera2.outputs import FfmpegOutput as _FfmpegOutput
-
-    return _FfmpegOutput(output_spec)
+    if not _PICAMERA2_OUTPUTS_AVAILABLE:
+        raise RuntimeError("picamera2 outputs unavailable")
+    return RecorderFfmpegOutput(output_args, device, config)

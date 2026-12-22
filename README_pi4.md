@@ -47,6 +47,8 @@ STEREOREC/20260530_213100/video.ts
   cut is still largely playable up to the point of truncation. The container is configurable
   via `video_container` (`"ts"` default, or `"mp4"` using fragmented MP4 so a crash still
   leaves a mostly-playable file — see the Configuration section).
+* **Footage is flushed to the drive every 5 s** (`fsync`), and again when a file is finalized,
+  so a power cut costs seconds of video rather than whatever the kernel was still holding in RAM.
 * Progress and status are persisted to `state.json` (below) so a crash can be reconciled on
   the next boot.
 * **A session can produce more than one video file.** If recording is safely stopped and
@@ -156,8 +158,9 @@ frame; it does nothing but bump a counter + timestamp for the frame-health monit
 3. `_drive_state()` — reconcile actual state toward intent: if USB is absent → safe-stop and
    `IDLE`/`RECOVERING`; if a session dir isn't built yet → build it; gate on free space;
    then `_ensure_recording()` or `_ensure_stopped()` depending on `_want_record`.
-4. Pet the systemd watchdog (`WATCHDOG=1`) at half the `WatchdogSec` interval. If any step
-   above hangs, the pings stop and systemd restarts the process.
+4. Pet the systemd watchdog (`WATCHDOG=1`), every tick and also between the slow steps of a
+   stop or restart, so a slow but healthy recovery isn't killed. If any step above hangs, the
+   pings stop and systemd restarts the process.
 
 The whole body is wrapped so a tick exception is logged and the loop continues; a fatal
 loop error transitions to `ERROR` and the process exits non-zero for systemd to restart.
@@ -420,7 +423,7 @@ sudo systemctl enable --now stereorec-update-button.service            # optiona
 ### Run on boot (final deployment)
 For an unattended device, the app should start automatically on every power-up. This is
 handled by **systemd** — the right tool for a headless, must-stay-running service: it starts
-at boot, restarts on crash (`Restart=always`), pets the watchdog (`WatchdogSec=30`), and
+at boot, restarts on crash (`Restart=always`), pets the watchdog (`WatchdogSec=60`), and
 logs to the journal.
 (`rc.local`, `cron @reboot`, and desktop-autostart all lack restart supervision and/or need
 a GUI session, so they are not used here.)
@@ -633,7 +636,7 @@ journal/kernel ring buffer:
 * `systemctl show` for the failed unit -- `Result` is the authoritative answer (`watchdog`,
   `oom-kill`, `signal`, `exit-code`, ...), plus restart count and timestamps.
 * The last 200 `journalctl -u stereorec` lines -- both systemd's own lifecycle messages
-  (e.g. `Watchdog timeout (limit 30s)!`) and the app's own log lines that made it to the
+  (e.g. `Watchdog timeout (limit 1min)!`) and the app's own log lines that made it to the
   journal (`StandardOutput=journal`), including the `camera_manager.py` breadcrumbs logged
   right before each call that's known to be able to hang instead of raising (querying camera
   info, constructing `Picamera2`, `configure()`, `start()`) -- the last one logged pinpoints
@@ -648,10 +651,12 @@ onto `<mount>/STEREOREC/failure_reports/` if the USB drive is mounted at the tim
 
 If the report's `Result` is `start-limit-hit`, the report leads with a loud banner calling that
 out specifically: it's the one `Result` where `Restart=always` has stopped mattering. systemd
-hit `StartLimitBurst` (too many failures in too short a window — no override is set, so
-systemd's defaults apply) and gave up on the unit entirely; it will sit stopped, LEDs dark,
+hit `StartLimitBurst` (too many failures in too short a window) and gave up on the unit entirely; it will sit stopped, LEDs dark,
 until someone runs `systemctl reset-failed stereorec && systemctl start stereorec` (or reboots)
-— unlike every other cause here, which self-heals.
+— unlike every other cause here, which self-heals. `stereorec.service` sets
+`StartLimitIntervalSec=0` so this shouldn't happen: systemd keeps restarting it however often it
+fails. Seeing it means the installed unit file is out of date (updates don't copy unit files;
+repeat Installation step 5).
 
 **Checking status:**
 ```bash
@@ -1234,6 +1239,7 @@ degrade gracefully and log warnings) but full recording requires the Pi + camera
 ### 0. Quick import / syntax check (any machine)
 ```bash
 python3 -m py_compile stereorec/*.py tools/*.py
+python3 -m unittest discover -s tests     # recovery logic, against fake hardware
 ```
 
 ### 1. USB removal / reinsertion
@@ -1277,7 +1283,7 @@ python3 -m py_compile stereorec/*.py tools/*.py
 * **Hang (watchdog):** simulate a hang to prove `WatchdogSec` works:
   ```bash
   sudo systemctl kill -s SIGSTOP stereorec      # freeze the process
-  # Within WatchdogSec (30s) systemd should kill + restart it.
+  # Within WatchdogSec (60s) systemd should kill + restart it.
   journalctl -u stereorec -e
   ```
   Also confirm `stereorec-failure-report@stereorec.service` fired and its report shows

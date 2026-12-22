@@ -243,26 +243,9 @@ def resolve_mount(config: Config, label: Optional[str] = None) -> Optional[str]:
 
 
 def _resolve_by_label(label: str) -> Optional[str]:
-    link = os.path.join("/dev/disk/by-label", label)
-    try:
-        device = os.path.realpath(link)
-    except OSError:
-        return None
-    if not os.path.exists(device):
-        return None
-    try:
-        with open("/proc/mounts", "r", encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) >= 2:
-                    try:
-                        if os.path.realpath(parts[0]) == device:
-                            return parts[1]
-                    except OSError:
-                        continue
-    except OSError:
-        return None
-    return None
+    # udev writes a space in a label as "\x20" in the link name.
+    link = os.path.join("/dev/disk/by-label", label.replace(" ", "\\x20"))
+    return _mountpoint_of(link, _proc_mounts())
 
 
 def _scan_mount_roots(config: Config, label: str) -> Optional[str]:

@@ -8,6 +8,9 @@ Wants=local-fs.target
 # stereorec-failure-report@.service and README_pi4.md's "Auto-updating over
 # Ethernet" section's neighbor, "Diagnosing watchdog/crash restarts".
 OnFailure=stereorec-failure-report@%n.service
+# Never give up restarting. By default systemd stops trying after 5 failures in
+# 10s, which would leave an unattended recorder down until someone reboots it.
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -17,15 +20,17 @@ Type=notify
 ExecStart=/opt/stereorec/venv/bin/python -m stereorec
 WorkingDirectory=/opt/stereorec
 Environment=STEREOREC_CONFIG=/opt/stereorec/config.json
-# Diagnostic only -- verbose libcamera/ISP pipeline-handler logging to track down
-# camera stalls that leave no trace in dmesg. Goes to the journal (`journalctl -u
-# stereorec`), NOT stereorec.log. Very high-volume at DEBUG -- remove this line
-# (and `systemctl daemon-reload && systemctl restart stereorec`) once done, or a
-# long recording session will bloat the journal.
-Environment=LIBCAMERA_LOG_LEVELS=*:DEBUG
+# Diagnostic only, off by default -- verbose libcamera/ISP pipeline-handler logging
+# to track down camera stalls that leave no trace in dmesg. Goes to the journal
+# (`journalctl -u stereorec`), NOT stereorec.log. Very high-volume: it costs CPU
+# and pushes everything else out of the journal. Uncomment, then `systemctl
+# daemon-reload && systemctl restart stereorec`; comment it out again once done.
+#Environment=LIBCAMERA_LOG_LEVELS=*:DEBUG
 Restart=always
 RestartSec=2
-WatchdogSec=30
+# The app pings every tick and between the slow steps of a recovery, so this only
+# has to be longer than the slowest single step (e.g. opening the camera).
+WatchdogSec=60
 KillSignal=SIGTERM
 TimeoutStopSec=90
 StandardOutput=journal

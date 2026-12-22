@@ -133,7 +133,8 @@ class CameraManager:
             return True
         except Exception:
             logger.exception("Camera open failed after %.2fs", time.monotonic() - open_start)
-            self.picam2 = None
+            # Release the device, or every later attempt can find the camera busy.
+            self.close()
             return False
 
     def _pre_callback(self, request) -> None:

@@ -19,7 +19,7 @@ from stereorec import audio
 from stereorec.camera_manager import CameraManager
 from stereorec.config import Config
 from stereorec.state_manager import StateManager
-from stereorec.util import is_writable_dir
+from stereorec.util import fsync_file, is_writable_dir
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +40,8 @@ class Recorder:
         self._on_fault = on_fault
         self._current_path: Optional[str] = None
         self._recording = False
-        self._last_size: Optional[int] = None
         self._monitor_stop = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
-        self._output = None
-        self._audio_device: Optional[str] = None
         # Set once an audio recording's ffmpeg dies on its own (mic unplugged,
         # device busy, unsupported format...). Every later run in this process
         # is video-only, so a bad microphone costs one recovery cycle and
@@ -68,6 +65,7 @@ class Recorder:
 
         index, filename = self._next_filename(session_dir)
         path = os.path.join(session_dir, filename)
+        output = None
         try:
             encoder = H264Encoder(
                 bitrate=self.config.bitrate, iperiod=self.config.keyframe_interval_frames
@@ -76,30 +74,30 @@ class Recorder:
                 logger.info("Recording via Picamera2 H264Encoder (V4L2 hardware path on Pi 4)")
 
             if self.config.video_container == "mp4":
-                # FfmpegOutput passes output_filename through to the ffmpeg command
-                # line verbatim, so extra muxer flags can be prefixed onto it --
-                # fragmented MP4 keeps a crashed recording mostly playable, similar
+                # Fragmented MP4 keeps a crashed recording mostly playable, similar
                 # in spirit to MPEG-TS.
-                output_spec = f"-movflags frag_keyframe+empty_moov {path}"
+                output_args = ["-movflags", "frag_keyframe+empty_moov", path]
             else:
-                output_spec = path
+                output_args = [path]
 
             if self._audio_failed:
                 audio_device = None
                 logger.warning("Audio disabled for this session after an earlier failure")
             else:
                 audio_device = audio.resolve_audio_device(self.config)
-            output = audio.make_output(output_spec, audio_device, self.config)
+            output = audio.make_output(output_args, audio_device, self.config)
 
             picam2.start_recording(encoder, output)
         except Exception:
             logger.exception("Failed to start recording")
+            if output is not None:
+                # picam2.close() doesn't stop outputs; a leftover ffmpeg would
+                # keep the microphone busy for the next attempt.
+                output.stop()
             if self._on_fault:
                 self._on_fault("start_failed")
             return False
 
-        self._output = output
-        self._audio_device = audio_device
         if audio_device:
             logger.info("Recording audio from %s", audio_device)
         else:
@@ -107,13 +105,15 @@ class Recorder:
         self._last_index = index
         self._current_path = path
         self._recording = True
-        self._last_size = None
         state_manager.register_video_file(filename)
         state_manager.set_recording_active(True)
 
-        self._monitor_stop.clear()
+        self._monitor_stop = threading.Event()  # one per run, see _monitor_loop
         self._monitor_thread = threading.Thread(
-            target=self._monitor_loop, name="recorder", args=(state_manager,), daemon=True
+            target=self._monitor_loop,
+            name="recorder",
+            args=(self._monitor_stop, path, output, state_manager),
+            daemon=True,
         )
         self._monitor_thread.start()
         logger.info("Recording started: %s", path)
@@ -129,58 +129,82 @@ class Recorder:
                 return index, name
             index += 1
 
-    def _monitor_loop(self, state_manager: StateManager) -> None:
-        while not self._monitor_stop.wait(_MONITOR_INTERVAL_S):
-            proc = getattr(self._output, "ffmpeg", None)
+    def _monitor_loop(
+        self, stop: threading.Event, path: str, output, state_manager: StateManager
+    ) -> None:
+        """Watch one recording run: ffmpeg alive, file growing, footage flushed.
+
+        Everything about the run is passed in rather than read from self: if a
+        slow drive makes this thread outlive stop()'s join, it must not mistake
+        the next run for its own.
+        """
+        last_size: Optional[int] = None
+        sync_warned = False
+        while not stop.wait(_MONITOR_INTERVAL_S):
+            proc = output.process
             returncode = proc.poll() if proc is not None else None
             if returncode is not None:
-                # ffmpeg only exits by itself if something broke: either the
-                # drive (yanked, or read-only after a filesystem error) or,
-                # with audio on, most likely the microphone. Check the drive
-                # first, so a drive fault doesn't cost audio on the drive
-                # recording fails over to.
-                logger.error(
-                    "ffmpeg exited unexpectedly (code %s) while recording %s",
-                    returncode,
-                    self._current_path,
-                )
-                if not is_writable_dir(os.path.dirname(self._current_path)):
-                    logger.error(
-                        "The recording drive stopped accepting writes -- treating this as "
-                        "a drive fault, not a microphone fault (audio stays on)"
-                    )
-                    if self._on_fault:
-                        self._on_fault("drive_unwritable")
-                    return
-                if self._audio_device:
-                    logger.warning(
-                        "Disabling audio (%s) for the rest of this session -- "
-                        "recovery will resume video-only",
-                        self._audio_device,
-                    )
-                    self._audio_failed = True
-                if self._on_fault:
-                    self._on_fault("ffmpeg_exited")
+                self._handle_ffmpeg_exit(stop, path, output, returncode)
                 return
 
             try:
-                size = os.path.getsize(self._current_path)
+                size = os.path.getsize(path)
             except OSError:
-                logger.error("Recording output missing: %s", self._current_path)
-                if self._on_fault:
-                    self._on_fault("output_missing")
+                logger.error("Recording output missing: %s", path)
+                self._raise_fault(stop, "output_missing")
                 return
 
-            if self._last_size is not None and size <= self._last_size:
-                logger.error("Recording output not growing: %s", self._current_path)
-                if self._on_fault:
-                    self._on_fault("no_growth")
+            if last_size is not None and size <= last_size:
+                logger.error("Recording output not growing: %s", path)
+                self._raise_fault(stop, "no_growth")
                 return
+            last_size = size
 
-            self._last_size = size
+            # Without this, footage sits in RAM until the kernel gets round to
+            # writing it (about 30s by default), and a power cut loses all of it.
+            try:
+                fsync_file(path)
+            except OSError as exc:
+                if not sync_warned:
+                    logger.warning("Could not flush %s to the drive: %s", path, exc)
+                    sync_warned = True
+
+            if stop.is_set():
+                return
             state_manager.touch()
             if self._on_saved:
                 self._on_saved()
+
+    def _handle_ffmpeg_exit(
+        self, stop: threading.Event, path: str, output, returncode: int
+    ) -> None:
+        # ffmpeg only exits by itself if something broke: either the drive
+        # (yanked, or read-only after a filesystem error) or, with audio on,
+        # most likely the microphone. Check the drive first, so a drive fault
+        # doesn't cost audio on the drive recording fails over to.
+        if stop.is_set():
+            return
+        logger.error("ffmpeg exited unexpectedly (code %s) while recording %s", returncode, path)
+        if not is_writable_dir(os.path.dirname(path)):
+            logger.error(
+                "The recording drive stopped accepting writes -- treating this as "
+                "a drive fault, not a microphone fault (audio stays on)"
+            )
+            self._raise_fault(stop, "drive_unwritable")
+            return
+        if output.device:
+            logger.warning(
+                "Disabling audio (%s) for the rest of this session -- "
+                "recovery will resume video-only",
+                output.device,
+            )
+            self._audio_failed = True
+        self._raise_fault(stop, "ffmpeg_exited")
+
+    def _raise_fault(self, stop: threading.Event, reason: str) -> None:
+        # Once this run is being stopped, its faults no longer matter.
+        if self._on_fault and not stop.is_set():
+            self._on_fault(reason)
 
     def stop(self, state_manager: Optional[StateManager] = None) -> None:
         stop_start = time.monotonic()
@@ -205,9 +229,11 @@ class Recorder:
                     )
                 except Exception:
                     logger.exception("Error stopping recording")
+            try:
+                fsync_file(self._current_path)
+            except OSError as exc:  # expected if the drive was pulled
+                logger.warning("Could not flush %s to the drive: %s", self._current_path, exc)
             self._recording = False
-            self._output = None
-            self._audio_device = None
 
         if state_manager is not None:
             state_manager.set_recording_active(False)
