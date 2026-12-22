@@ -22,7 +22,7 @@ from stereorec import logging_setup, sd_notify
 from stereorec.camera_manager import CameraManager
 from stereorec.config import Config
 from stereorec.led_manager import LedManager
-from stereorec.recorder import Recorder
+from stereorec.recorder import CLOCK_CORRECTED, Recorder
 from stereorec.state_manager import StateManager, read_previous
 from stereorec.states import State, transition_allowed
 from stereorec.thermal_manager import ZONE_DANGER, ZONE_NORMAL, ThermalManager
@@ -172,6 +172,8 @@ class RecorderApp:
             logger.warning("Camera stall detected -- recovering (%s)", self._diagnostics_snapshot())
             self._log_kernel_log_tail()
             self._schedule_followup_journal_capture()
+        elif fault_reason == CLOCK_CORRECTED:
+            logger.info("Continuing in a new file because the system clock was corrected")
         elif fault:
             logger.warning(
                 "Recording fault (%s) -- recovering (%s)", fault_reason, self._diagnostics_snapshot()
@@ -180,7 +182,8 @@ class RecorderApp:
             self._schedule_followup_journal_capture()
 
         next_state = State.RECOVERING
-        if not thermal_danger:  # running hot isn't a failure
+        # Running hot isn't a failure, and neither is a corrected clock.
+        if not thermal_danger and (stall or fault_reason != CLOCK_CORRECTED):
             if self.recorder.is_recording:  # a failed start was already counted
                 self._count_failure()
             next_state = self._recovery_state()
@@ -559,7 +562,8 @@ class RecorderApp:
         if self.state_manager is not None:
             self.state_manager.transition(new_state)
         on_backup = self._primary_drive is not None and self._active_label != self._primary_drive
-        self.led_manager.set_state(new_state, on_backup_drive=on_backup)
+        if new_state != State.SHUTDOWN:  # _shutdown() turns the LEDs off, at the very end
+            self.led_manager.set_state(new_state, on_backup_drive=on_backup)
 
     def _shutdown(self) -> None:
         if self._shutdown_done:
@@ -567,7 +571,6 @@ class RecorderApp:
         self._shutdown_done = True
         logger.info("Shutting down")
         self._ensure_stopped()
-        self.led_manager.close()
         self.thermal_manager.stop()
         self.recorder.finish_writing(SHUTDOWN_WRITE_S)
         self._recovery_step_done()
@@ -579,4 +582,7 @@ class RecorderApp:
         if self.state_manager is not None:
             self._release_active_drive()  # closes the USB log so the drive can unmount
         self.usb_manager.unmount_owned()
+        # Last, so that "LEDs off" means everything is saved, and an LED problem can't
+        # cost footage.
+        self.led_manager.close()
         logging.shutdown()

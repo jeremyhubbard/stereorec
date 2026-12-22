@@ -30,6 +30,18 @@ _FINISH_WAIT_S = 2.0
 # Log it when this much footage is waiting for the drive.
 _BACKLOG_WARN_S = 5.0
 _CLOCK_STEP_S = 1.0
+_CLOCK_CHECK_S = 0.5
+# Fault reason: nothing is broken, but the recording has to continue in a new file.
+CLOCK_CORRECTED = "clock_corrected"
+
+
+def _clock_offset() -> float:
+    """How far the system clock is ahead of the clock that never gets corrected."""
+    while True:
+        before = time.monotonic()
+        now = time.time()
+        if time.monotonic() - before < _CLOCK_STEP_S / 4:  # not interrupted in between
+            return now - before
 
 
 def _release_encoder(picam2, encoder) -> None:
@@ -75,6 +87,7 @@ class Recorder:
         self._last_index = 0
         self._pool = BufferPool.for_config(config)
         self._writers: List[DriveWriter] = []  # those not yet known to be done
+        self._output = None  # of the current or latest recording
 
     def start(self, session_dir: str, state_manager: StateManager) -> bool:
         picam2 = self.camera_manager.picam2
@@ -129,6 +142,7 @@ class Recorder:
         else:
             logger.info("Recording without audio")
         self._last_index = index
+        self._output = output
         self._current_path = path
         self._recording = True
         state_manager.register_video_file(filename)
@@ -166,9 +180,23 @@ class Recorder:
         """
         writer = output.writer
         behind = False
-        clock = time.time() - time.monotonic()
+        clock = _clock_offset()
         last_size: Optional[int] = None
-        while not stop.wait(_MONITOR_INTERVAL_S):
+        next_check = time.monotonic() + _MONITOR_INTERVAL_S
+        while not stop.wait(min(_CLOCK_CHECK_S, _MONITOR_INTERVAL_S)):
+            clock_now = _clock_offset()
+            if abs(clock_now - clock) > _CLOCK_STEP_S:
+                logger.info("The system clock was corrected by %+.0f s", clock_now - clock)
+                if output.device is not None:  # see audio.steady_timestamps()
+                    output.out_of_step = True
+                    self._raise_fault(stop, CLOCK_CORRECTED)
+                    return
+            clock = clock_now
+
+            if time.monotonic() < next_check:
+                continue
+            next_check = time.monotonic() + _MONITOR_INTERVAL_S
+
             if writer.error is not None:
                 self._raise_fault(stop, "drive_write_failed")
                 return
@@ -185,11 +213,6 @@ class Recorder:
                 self._raise_fault(stop, "drive_stuck" if writer.full else "no_growth")
                 return
             last_size = size
-
-            clock_now = time.time() - time.monotonic()
-            if abs(clock_now - clock) > _CLOCK_STEP_S:
-                logger.info("The system clock was corrected by %+.0f s", clock_now - clock)
-            clock = clock_now
 
             backlog = writer.seconds(writer.pending)
             if backlog > _BACKLOG_WARN_S:
@@ -251,15 +274,17 @@ class Recorder:
                 except Exception:
                     logger.exception("Error stopping recording")
             self._recording = False
-            self._report_writer(self._writers[-1])
+            # After a clock correction, recording has to resume quickly.
+            wait_s = 0.0 if self._output.out_of_step else _FINISH_WAIT_S
+            self._report_writer(self._writers[-1], wait_s)
 
         if state_manager is not None:
             state_manager.set_recording_active(False)
 
         logger.debug("Recorder.stop() total: %.1fs", time.monotonic() - stop_start)
 
-    def _report_writer(self, writer: DriveWriter) -> None:
-        finished = writer.wait(_FINISH_WAIT_S)
+    def _report_writer(self, writer: DriveWriter, wait_s: float) -> None:
+        finished = writer.wait(wait_s)
         if writer.error is not None:
             return  # already logged, and expected if the drive was pulled
         logger.info(

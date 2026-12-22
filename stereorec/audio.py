@@ -127,6 +127,10 @@ def steady_timestamps(config: Config, with_audio: bool) -> List[str]:
 
     A step back, or a step forward that's too long to be a camera stall, is replaced by
     one frame. Real pauses have to stay, or the picture would run ahead of the sound.
+
+    With a microphone this only keeps the end of the file clean. ffmpeg spreads the step
+    over about 2 s of sound but not of video, so they no longer match, and ffmpeg 7 stops
+    writing when they're far apart. The recorder therefore starts a new file.
     """
     longest_pause = config.frame_stall_threshold_s + _STALL_MARGIN_S
 
@@ -162,6 +166,9 @@ class RecorderFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
         self.device = device
         self.config = config
         self.process: Optional[subprocess.Popen] = None
+        # Set when sound and picture no longer match. stop() then doesn't let ffmpeg
+        # finish what it's still holding.
+        self.out_of_step = False
 
     def command(self) -> List[str]:
         config = self.config
@@ -235,6 +242,8 @@ class RecorderFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
         except OSError:
             pass  # ffmpeg already exited
         grace = _AUDIO_STOP_GRACE_S if self.device is not None else _VIDEO_STOP_GRACE_S
+        if self.out_of_step:
+            grace = 0
         try:
             proc.wait(timeout=grace)
             return

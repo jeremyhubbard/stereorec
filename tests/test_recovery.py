@@ -8,12 +8,13 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
 from tests import fakes  # noqa: F401  (must come before stereorec imports)
 from stereorec import app as app_module
-from stereorec import camera_manager, logging_setup, state_manager, usb_manager, util
+from stereorec import camera_manager, led_manager, logging_setup, state_manager, usb_manager, util
 from stereorec.config import Config
 from stereorec.states import State
 
@@ -128,6 +129,7 @@ class RecoveryTest(unittest.TestCase):
         self.app._tick()
         steps = mock.Mock()
         self.app.thermal_manager = mock.Mock()
+        self.app.led_manager = steps.led
         self.recorder.finish_writing = steps.finish_writing
         self.app.usb_manager.unmount_owned = steps.unmount
         session = os.path.join(self.drives["A"], "STEREOREC", "session", "state.json")
@@ -139,7 +141,20 @@ class RecoveryTest(unittest.TestCase):
         steps.unmount.side_effect = unmount
         with mock.patch.object(app_module.logging, "shutdown"):
             self.app._shutdown()
-        self.assertEqual([call[0] for call in steps.mock_calls], ["finish_writing", "unmount"])
+        # The recording color stays on until everything is safely stored.
+        self.assertEqual(
+            [call[0] for call in steps.mock_calls], ["finish_writing", "unmount", "led.close"]
+        )
+
+    def test_corrected_clock_continues_in_a_new_file_and_is_not_a_failure(self):
+        self.app._tick()
+        for _ in range(6):
+            self.app._on_fault(app_module.CLOCK_CORRECTED)
+            self.app._tick()
+            self.assertEqual(self.app._state, State.RECORDING)
+        self.assertEqual(self.recorder.stops, 6)
+        self.assertEqual(self.app._restart_attempts, 0)
+        self.app._log_kernel_log_tail.assert_not_called()
 
     def test_returning_primary_does_not_interrupt_backup(self):
         self.app._tick()
@@ -352,6 +367,74 @@ class CameraOpenTest(unittest.TestCase):
                 self.assertEqual(requested["main"], {"size": (1920, 1080)})
                 manager.close()
         self.assertEqual(reads.call_count, 1)
+
+
+class LedTest(unittest.TestCase):
+    """Two processes that share the LED hardware, with the driver's real behavior."""
+
+    def setUp(self):
+        self.user = None  # the process whose setup the hardware is running with
+        self.shown = None
+
+    def process(self, name):
+        """(LedManager, what the driver does when that process exits)"""
+        case = self
+        in_use = []
+
+        def cleanup():
+            if in_use:
+                in_use.clear()
+                case.user = None  # off for everyone, whoever uses it now
+
+        class Strip(list):
+            def fill(self, color):
+                self[:] = [color] * len(self)
+
+            def show(self):
+                if not in_use:
+                    in_use.append(True)
+                    case.user = name
+                case.assertEqual(case.user, name, "the real driver would hang here")
+                case.shown = list(self)
+
+        module = "adafruit_blinka.microcontroller.bcm283x.neopixel"
+        names = [module.rsplit(".", i)[0] for i in range(1, 4)]
+        modules = {n: types.ModuleType(n) for n in names}
+        modules[module] = mock.Mock(neopixel_cleanup=cleanup)
+        manager = led_manager.LedManager(Config())
+        manager._strip = Strip([(0, 0, 0)] * 2)
+        return manager, cleanup, mock.patch.dict(sys.modules, modules)
+
+    def test_updater_exit_does_not_switch_off_the_recorders_leds(self):
+        updater, updater_exit, updater_modules = self.process("updater")
+        recorder, _, recorder_modules = self.process("recorder")
+        updater.set_updating()
+        with updater_modules:
+            updater.close()
+        self.assertEqual(self.shown, [(0, 0, 0)] * 2)
+        recorder.set_state(State.RECORDING)
+        updater_exit()
+        recorder.set_thermal_zone("warning")
+        self.assertEqual(self.shown[0], Config().led_state_colors["RECORDING"])
+        with recorder_modules:
+            recorder.close()
+            recorder.close()
+        self.assertEqual(self.shown, [(0, 0, 0)] * 2)
+        self.assertIsNone(self.user)
+
+    def test_no_update_after_closing(self):
+        manager, _, modules = self.process("recorder")
+        with modules:
+            manager.close()
+        manager.set_thermal_zone("warning")
+        manager._set_pixel(1, (1, 1, 1))  # was already past the first check
+        self.assertIsNone(self.user)
+
+    def test_closes_without_the_driver(self):
+        manager, _, _ = self.process("recorder")
+        with mock.patch.dict(sys.modules, {"adafruit_blinka": None}):
+            manager.close()
+        self.assertEqual(self.shown, [(0, 0, 0)] * 2)
 
 
 class FsckShutdownTest(unittest.TestCase):

@@ -4,10 +4,14 @@ Planned work, in order. Each item is evaluated before anything is built.
 
 ## 0. Finish testing and verification
 
-- [ ] Record on the Pi with the new 1920×1080 size. Both eyes whole, about 30 fps, no gaps.
-- [ ] Clock fix: restart the Pi with the internet connected and record. No long freeze near the start.
-- [ ] Find out why the recorder took 64 s to stop during an update (2026-12-22 00:30:53). Needs the
-      `failure_reports` folder from the USB drive.
+- [x] Record on the Pi with the new 1920×1080 size. Both eyes whole, about 30 fps, no gaps.
+- [ ] Record for about 90 minutes with the new size. Temperature, gaps, both eyes still whole.
+- [ ] Clock fix: restart the Pi with the internet connected and record. When the clock is corrected,
+      a new file starts, and only a second or two is missing between the two.
+- [x] Find out why the recorder took 64 s to stop during an update (2026-12-22 00:30:53): most likely
+      the LEDs. The updater switched their hardware off when it exited, after the recorder had
+      started using it.
+- [ ] LED fix: after the next two updates, stop a recording with the button. The red LED goes off.
 - [ ] Set the drive labels in the Pi's `config.json` (`STEREOBAK` main, `STEREOREC1` backup).
 - [ ] Stitching: make a new calibration from the first new-size recording. Calibrations made
       before the size change stitch new recordings wrongly.

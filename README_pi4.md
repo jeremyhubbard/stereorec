@@ -524,9 +524,10 @@ supercapacitor HAT that raises a GPIO on input-power loss; a small listener runs
 #### Blanking the NeoPixel LEDs on shutdown
 The button triggers a normal systemd shutdown, so `stereorec`'s `SIGTERM` handler runs
 **while the Pi still has power** — the window in which the strip can be sent an "all off"
-frame. This is handled automatically: `RecorderApp._shutdown()` (`stereorec/app.py`) calls
-`led_manager.close()` right after finalizing the recording and closing the camera, which
-blanks every pixel before the process exits. No separate `leds-off.service` or extra script
+frame. This is handled automatically: turning the LEDs off is the very last step of
+`RecorderApp._shutdown()` (`stereorec/app.py`). The recording color stays on until then, so
+**LEDs off means the recording is saved and the drives are unmounted**. Still wait for the
+board's green LED to stop before cutting power. No separate `leds-off.service` or extra script
 is needed.
 
 > **Caveat:** this only helps while the Pi still has power (during the stop phase, before the
@@ -1102,10 +1103,13 @@ system, and the service runs as root, so it can open the device.
   reaches end-of-file, so after the video drains, ffmpeg is sent SIGTERM; it still writes a
   clean file.
 * **Clock corrections.** The Pi has no battery-backed clock, so it's wrong after power-up until the
-  network corrects it. If that happens while recording, the step is taken out of both streams
-  (`steady_timestamps` in `audio.py`). Forward steps under about 10 s stay in as a short freeze,
-  because they can't be told apart from a camera pause. The session folder keeps the name, and so
-  the date, it got before the correction.
+  network corrects it. If that happens while recording with a microphone, the recorder continues in
+  a new file (`video_2.ts`, ...) within a few seconds, because ffmpeg can't keep sound and picture
+  together across the step. That isn't counted as a failure. The log says `The system clock was
+  corrected by ...`. Without a microphone the file simply continues, with the step taken out
+  (`steady_timestamps` in `audio.py`). Forward steps under about 10 s then stay in as a short
+  freeze, because they can't be told apart from a camera pause. The session folder keeps the name,
+  and so the date, it got before the correction.
 * **Sync.** Both streams are stamped with wall-clock time as ffmpeg receives them. Video
   arrives after the hardware encoder's latency, so audio may lead slightly. If ball kicks
   visibly lead or lag the sound, adjust `audio_sync_s` (negative = audio earlier).

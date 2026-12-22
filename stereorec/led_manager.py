@@ -6,6 +6,7 @@ logged no-op everywhere -- a flaky strip must never affect recording.
 from __future__ import annotations
 
 import logging
+import threading
 
 from stereorec.config import Config
 from stereorec.states import State
@@ -26,10 +27,26 @@ STATE_PIXEL_INDEX = 0
 THERMAL_PIXEL_INDEX = 1
 
 
+def _release_hardware() -> None:
+    """Have the driver let go of the LED hardware now.
+
+    By default it does that when the process exits, which switches the hardware off for
+    every process. The updater exits after it has started the recorder: the recorder's
+    LEDs would then stay as they are, and its next LED update would hang forever.
+    """
+    try:
+        from adafruit_blinka.microcontroller.bcm283x.neopixel import neopixel_cleanup
+    except (ImportError, NotImplementedError):
+        return  # not the Pi 4 driver
+    neopixel_cleanup()
+
+
 class LedManager:
     def __init__(self, config: Config):
         self.config = config
         self._strip = None
+        # The thermal thread and the main thread both set pixels.
+        self._lock = threading.Lock()
 
     def open(self) -> bool:
         if not self.config.led_enabled:
@@ -86,21 +103,27 @@ class LedManager:
         self._set_pixel(STATE_PIXEL_INDEX, self.config.led_update_color)
 
     def _set_pixel(self, index: int, color) -> None:
-        try:
-            self._strip[index] = tuple(color)
-            self._strip.show()
-        except Exception:
-            logger.exception("Failed to update LED pixel %d", index)
-
-    def blank(self) -> None:
-        if self._strip is None:
-            return
-        try:
-            self._strip.fill((0, 0, 0))
-            self._strip.show()
-        except Exception:
-            logger.exception("Failed to blank LED strip")
+        with self._lock:
+            if self._strip is None:  # closed in the meantime
+                return
+            try:
+                self._strip[index] = tuple(color)
+                self._strip.show()
+            except Exception:
+                logger.exception("Failed to update LED pixel %d", index)
 
     def close(self) -> None:
-        self.blank()
-        self._strip = None
+        """Turn the LEDs off and let go of them, so another process can use them."""
+        with self._lock:
+            if self._strip is None:
+                return
+            try:
+                self._strip.fill((0, 0, 0))
+                self._strip.show()
+            except Exception:
+                logger.exception("Failed to blank LED strip")
+            self._strip = None
+            try:
+                _release_hardware()
+            except Exception:
+                logger.exception("Failed to release the LED hardware")

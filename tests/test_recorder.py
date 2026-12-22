@@ -218,6 +218,42 @@ class RecorderTest(unittest.TestCase):
         self.assertTrue(self.fault_raised.wait(5))
         self.assertEqual(self.faults, ["no_growth"])
 
+    def step_clock(self, seconds):
+        real = time.time
+        patcher = mock.patch.object(recorder.time, "time", lambda: real() + seconds)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_corrected_clock_starts_a_new_file_without_waiting(self):
+        for step in (42755, 25, -60):
+            with self.subTest(step=step):
+                self.faults.clear()
+                self.fault_raised.clear()
+                self.proc = fakes.FakeProc(exits_on="term")
+                self.start()
+                self.assertFalse(self.fault_raised.wait(0.2))
+                self.step_clock(step)
+                self.assertTrue(self.fault_raised.wait(5))
+                self.assertEqual(self.faults, [recorder.CLOCK_CORRECTED])
+                with mock.patch.object(self.proc, "wait", wraps=self.proc.wait) as wait:
+                    self.rec.stop()
+                self.assertEqual(wait.call_args_list[0], mock.call(timeout=0))
+                self.assertEqual(self.proc.calls, ["term"])
+                self.assertFalse(self.rec._audio_failed)
+
+    def test_corrected_clock_does_not_interrupt_a_recording_without_sound(self):
+        self.device = None
+        self.start()
+        self.step_clock(42755)
+        self.assertFalse(self.fault_raised.wait(0.5))
+
+    def test_interrupted_clock_reading_is_not_a_correction(self):
+        with mock.patch.object(recorder, "time") as clock:
+            # The process was paused for 3 s between the first two readings.
+            clock.monotonic.side_effect = [10.0, 13.0, 13.0, 13.0]
+            clock.time.side_effect = [113.0, 113.0]
+            self.assertEqual(recorder._clock_offset(), 100.0)
+
     def test_monitor_stuck_past_stop_stays_silent(self):
         stop = threading.Event()
         stop.set()
