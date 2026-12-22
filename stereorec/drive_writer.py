@@ -167,11 +167,11 @@ class DriveWriter:
         # No fsync while recording: on a slow drive that causes the very pauses
         # this buffer is for. The kernel writes data out within about 30 s anyway.
         try:
+            data = self._next_chunk()
+            if data is None:
+                return  # recording never got going: don't leave an empty file behind
             with open(self.path, "wb", buffering=0) as fh:
-                while True:
-                    data = self._next_chunk()
-                    if data is None:
-                        break
+                while data is not None:
                     view = memoryview(data)
                     try:
                         while view:
@@ -179,6 +179,7 @@ class DriveWriter:
                     finally:
                         with self._pool.changed:
                             self._release(len(data))
+                    data = self._next_chunk()
                 os.fsync(fh.fileno())
         except OSError as exc:
             logger.error("Writing %s failed: %s", self.path, exc)

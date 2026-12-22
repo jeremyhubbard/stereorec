@@ -45,6 +45,8 @@ SERVICE = "stereorec"
 UPDATE_TIMER = "stereorec-update.timer"
 CHUNK = 64 * 1024
 BURST_MB = 256
+BURST_MAX_S = 30.0  # a slow drive doesn't need the whole BURST_MB to be measured
+BURST_STEP = 4 * 2**20
 PAUSE_S = 0.25  # a write that takes longer counts as a pause
 DRIVES_WAIT_S = 8.0
 
@@ -89,9 +91,12 @@ def test_drive(folder: str, bytes_per_s: float, seconds: float, burst_mb: int = 
     try:
         with open(path, "wb", buffering=0) as fh:
             start = time.monotonic()
-            for _ in range(burst_mb * 2**20 // CHUNK):
-                fh.write(chunk)
-            os.fsync(fh.fileno())
+            burst = 0
+            while burst < burst_mb * 2**20 and time.monotonic() - start < BURST_MAX_S:
+                for _ in range(BURST_STEP // CHUNK):
+                    fh.write(chunk)
+                os.fsync(fh.fileno())  # or this would only measure RAM
+                burst += BURST_STEP
             burst_s = time.monotonic() - start
 
             start = time.monotonic()
@@ -111,7 +116,7 @@ def test_drive(folder: str, bytes_per_s: float, seconds: float, burst_mb: int = 
         if os.path.exists(path):
             os.unlink(path)
     return {
-        "top_speed_mb_per_s": round(burst_mb / max(burst_s, 1e-6), 1),
+        "top_speed_mb_per_s": round(burst / 2**20 / max(burst_s, 1e-6), 1),
         "needed_mb_per_s": round(bytes_per_s / 2**20, 2),
         "most_behind_s": round(behind, 2),
         "pauses": pauses,  # [when, how long], in seconds
@@ -124,7 +129,7 @@ def test_drives(config: Config, mounts: Dict[str, str], seconds: float) -> dict:
     needed_mb = BURST_MB + bytes_per_s * seconds / 2**20
     results = {}
     for name, mount in mounts.items():
-        print(f"  {name}: {seconds:.0f} s ...")
+        print(f"  {name}: about {seconds + BURST_MAX_S:.0f} s ...")
         if free_space_mb(mount) < needed_mb + 100:
             results[name] = {"error": "not enough free space"}
             continue
@@ -217,7 +222,7 @@ def run_steps(args: argparse.Namespace, config: Config, usb: UsbManager) -> int:
     steps = {
         "system": lambda: {name: shell(cmd) for name, cmd in SYSTEM_COMMANDS.items()},
         "drives": lambda: test_drives(config, mounts, args.drive_seconds),
-        "frames": lambda: test_frame_size.compare(config, out_dir, args.clip_seconds),
+        "frames": lambda: test_frame_size.compare(out_dir, args.clip_seconds),
         "recorder": lambda: test_recorder(mounts, args.record_seconds),
     }
     for number, (name, step) in enumerate(steps.items(), 1):
@@ -252,6 +257,7 @@ def main() -> int:
 
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, _exit_on_signal)
+    test_frame_size.use_recorder_config()
     config = Config.load()
     # An update partway through would restart the recorder and take the camera.
     timer_was_on = systemctl("is-active", "--quiet", UPDATE_TIMER)

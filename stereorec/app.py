@@ -41,6 +41,9 @@ from stereorec.util import (
 logger = logging.getLogger(__name__)
 
 JOURNAL_TAIL_SECONDS = 10
+# At most one capture per this long. Each capture is itself in the journal, so with
+# a fault every few seconds each one would contain all the earlier ones.
+JOURNAL_CAPTURE_INTERVAL_S = 60.0
 # Recording must run this long before earlier failures are forgotten. Otherwise
 # a camera that starts fine but stalls every few seconds would never reach ERROR.
 HEALTHY_RECORDING_S = 60.0
@@ -82,6 +85,7 @@ class RecorderApp:
         self._recording_since = 0.0
         self._last_recovery_attempt = 0.0
         self._last_tick_failed = False
+        self._last_journal_capture: Optional[float] = None
 
         self._pending_lock = threading.Lock()
         self._stall_pending = False
@@ -211,6 +215,11 @@ class RecorderApp:
         above is for), so this runs on its own daemon thread instead, off the
         main tick loop.
         """
+        now = time.monotonic()
+        last = self._last_journal_capture
+        if last is not None and now - last < JOURNAL_CAPTURE_INTERVAL_S:
+            return
+        self._last_journal_capture = now
 
         def _capture() -> None:
             time.sleep(JOURNAL_TAIL_SECONDS)

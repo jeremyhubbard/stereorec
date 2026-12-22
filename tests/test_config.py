@@ -28,7 +28,7 @@ class ConfigTest(unittest.TestCase):
             example = json.load(fh)
         config = self.load(example)
         self.assertEqual(config.problems, [])
-        self.assertEqual((config.frame_width, config.frame_height), (2028, 1520))
+        self.assertEqual((config.frame_width, config.frame_height), (2028, 1080))
         self.assertTrue(config.led_enabled)
 
     def test_every_default_passes_its_own_check(self):
@@ -85,7 +85,7 @@ class ConfigTest(unittest.TestCase):
         for content in ('{"bitrate": 1 "framerate": 30}', "[]", ""):
             with self.subTest(content=content):
                 config = self.load(content)
-                self.assertEqual((config.frame_width, config.frame_height), (2028, 1520))
+                self.assertEqual((config.frame_width, config.frame_height), (2028, 1080))
                 self.assertEqual(len(config.problems), 1)
 
     def test_infinite_and_nan_numbers(self):

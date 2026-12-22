@@ -325,6 +325,8 @@ class FrameSizeTest(unittest.TestCase):
     def test_only_the_current_size_exceeds_the_encoder(self):
         too_big = [c.name for c in frame_size.CANDIDATES if max(c.size) > 1920]
         self.assertEqual(too_big, ["current"])
+        tall = [c.name for c in frame_size.CANDIDATES if c.needs_higher_level]
+        self.assertEqual(tall, ["full_view", "full_view_max"])
 
     def test_best_is_the_widest_view_then_the_most_detail(self):
         results = {
@@ -346,6 +348,46 @@ class FrameSizeTest(unittest.TestCase):
         self.assertEqual(frame_size.best(results).name, "same_view")
         self.assertIsNone(frame_size.best({"current": results["current"]}))
 
+    def test_tall_frames_ask_for_level_5_1(self):
+        applied = []
+
+        class V4L2Encoder:  # same structure as Picamera2 0.3.36
+            def _start(self):
+                applied.append(list(self._controls))
+
+        class H264Encoder(V4L2Encoder):
+            def __init__(self, **options):
+                self.options = options
+
+            def _start(self):
+                self._controls = [("period", 30), ("level", "4.2")]
+                super()._start()
+
+        modules = {
+            "picamera2.encoders.v4l2_encoder": mock.Mock(V4L2Encoder=V4L2Encoder),
+            "videodev2": mock.Mock(
+                V4L2_CID_MPEG_VIDEO_H264_LEVEL="level", V4L2_MPEG_VIDEO_H264_LEVEL_5_1="5.1"
+            ),
+        }
+        with mock.patch.dict(sys.modules, modules), mock.patch.object(
+            sys.modules["picamera2.encoders"], "H264Encoder", H264Encoder
+        ):
+            for candidate in frame_size.CANDIDATES:
+                frame_size.make_encoder(candidate, Config())._start()
+        levels = [dict(controls)["level"] for controls in applied]
+        self.assertEqual(levels, ["4.2", "4.2", "4.2", "5.1", "5.1"])
+        self.assertTrue(all(("period", 30) in controls for controls in applied))
+
+    def test_crashed_or_hung_recording_is_reported(self):
+        candidate = frame_size.CANDIDATES[0]
+        with tempfile.TemporaryDirectory() as out:
+            crashed = mock.Mock(stdout="segfault", returncode=-11)
+            with mock.patch.object(frame_size.subprocess, "run", return_value=crashed):
+                self.assertIn("-11", frame_size.record_separately(candidate, out, 1)["error"])
+            hung = subprocess.TimeoutExpired("x", 1)
+            with mock.patch.object(frame_size.subprocess, "run", side_effect=hung):
+                self.assertIn("no result", frame_size.record_separately(candidate, out, 1)["error"])
+
     def run_tool(self, out, picam2):
         cls = mock.Mock(return_value=picam2)
         picam2.camera_controls = {"ScalerCrop": ((0, 0, 64, 64), (0, 0, 4056, 3040), None)}
@@ -354,6 +396,18 @@ class FrameSizeTest(unittest.TestCase):
         probed = {"encoded_size": [1920, 1440], "fps": 30.0, "longest_gap_s": 0.04}
         writer = mock.Mock(error=None, received=1, max_pending=0)
         writer.seconds.return_value = 0.0
+
+        class Exited(BaseException):
+            pass
+
+        def run(command, **kwargs):  # the child process, but in this one
+            name = command[command.index("--only") + 1]
+            with mock.patch.object(frame_size.os, "_exit", side_effect=Exited):
+                with self.assertRaises(Exited):
+                    frame_size.record_only(name, Config(), out, 0.01)
+            return mock.Mock(stdout="", returncode=0)
+
+        encoder = lambda candidate, config: mock.Mock()  # noqa: E731
         with mock.patch.object(sys.modules["picamera2"], "Picamera2", cls), mock.patch.multiple(
             frame_size,
             recorder_is_running=lambda: False,
@@ -362,6 +416,10 @@ class FrameSizeTest(unittest.TestCase):
             similarity=lambda *args: 0.98,
             DriveWriter=lambda path, pool: writer,
             SETTLE_S=0,
+            make_encoder=encoder,
+            read_throttled_flags=lambda: "0x0",
+        ), mock.patch.object(frame_size.subprocess, "run", run), mock.patch.object(
+            frame_size.traceback, "print_exc"
         ), mock.patch.object(frame_size.os, "sync", create=True), mock.patch.object(
             sys, "argv", ["x", "--seconds", "0.01", "--out", out]
         ), contextlib.redirect_stdout(io.StringIO()):
@@ -372,11 +430,11 @@ class FrameSizeTest(unittest.TestCase):
     def test_one_rejected_size_does_not_stop_the_others(self):
         with tempfile.TemporaryDirectory() as out:
             picam2 = mock.MagicMock()
-            picam2.configure.side_effect = [RuntimeError("no memory"), None, None, None]
+            picam2.configure.side_effect = [RuntimeError("no memory"), None, None, None, None]
             results = self.run_tool(out, picam2)
         self.assertIn("no memory", results["current"]["error"])
-        self.assertEqual(len([r for r in results.values() if "error" not in r]), 3)
-        self.assertEqual(picam2.close.call_count, 4)
+        self.assertEqual([r["error"] for r in results.values() if "error" in r][1:], [])
+        self.assertEqual(picam2.close.call_count, 5)
         self.assertEqual(picam2.set_controls.call_args[0][0], {"ScalerCrop": (0, 0, 4056, 3040)})
 
 

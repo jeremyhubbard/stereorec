@@ -61,7 +61,10 @@ def is_writable_dir(path: str, probe_name: str = ".stereorec_write_probe") -> bo
     try:
         with open(probe_path, "wb") as fh:
             fh.write(b"ok")
-        os.unlink(probe_path)
+        try:
+            os.unlink(probe_path)
+        except FileNotFoundError:
+            pass  # another StereoRec program was probing the same drive just now
         return True
     except OSError:
         return False

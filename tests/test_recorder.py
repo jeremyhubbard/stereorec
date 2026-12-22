@@ -193,6 +193,19 @@ class RecorderTest(unittest.TestCase):
         self.assertFalse(self.start())
         self.assertIsNotNone(self.proc.returncode)
         self.assertEqual(self.faults, ["start_failed"])
+        self.assertTrue(self.rec.finish_writing(5))
+        self.assertEqual(os.listdir(self.dir), [])  # no empty video file
+
+    def test_failed_encoder_is_released(self):
+        encoder = mock.Mock()
+        encoder.stop.side_effect = OSError("not streaming")
+        encoder.vd.closed = False
+        recorder._release_encoder(mock.Mock(_encoders=set()), encoder)
+        encoder.vd.close.assert_called_once()
+
+        running = mock.Mock()
+        recorder._release_encoder(mock.Mock(_encoders={running}), running)
+        running.stop.assert_not_called()
 
 
 class DriveWriterTest(unittest.TestCase):

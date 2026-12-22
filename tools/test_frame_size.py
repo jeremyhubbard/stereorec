@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 from typing import List, Optional, Tuple
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -50,6 +51,10 @@ Size = Tuple[int, int]
 MIN_FPS = 29.5
 SETTLE_S = 2.0  # exposure and white balance
 DRIVE_WAIT_S = 60.0
+OVERHEAD_S = 120.0  # opening the camera, stills, ffprobe
+# The largest frame H.264 level 4.2 allows, in 16x16 blocks. Picamera2 never asks for
+# a higher level, and the encoder refuses a frame that's too big for its level.
+LEVEL_4_2_BLOCKS = 8704
 VISIBLE_GAP_S = 0.25
 
 
@@ -61,10 +66,16 @@ class Candidate:
     whole_mode: bool  # squeeze the sensor's whole picture in, even if that changes its shape
     note: str
 
+    @property
+    def needs_higher_level(self) -> bool:
+        width, height = self.size
+        return -(-width // 16) * -(-height // 16) > LEVEL_4_2_BLOCKS
+
 
 CANDIDATES = (
     Candidate("current", (2028, 1080), (2028, 1080), False, "what the recorder does now"),
     Candidate("same_view", (1920, 1080), (2028, 1080), True, "current height, both eyes whole"),
+    Candidate("full_view_low", (1920, 1152), (2028, 1520), True, "full height, squeezed to fit"),
     Candidate("full_view", (1920, 1440), (2028, 1520), True, "full height, evenly scaled"),
     Candidate("full_view_max", (1920, 1520), (2028, 1520), True, "full height, every row kept"),
 )
@@ -171,9 +182,33 @@ def _rectangle(value) -> Optional[List[int]]:
     return [int(v) for v in value]
 
 
+def make_encoder(candidate: Candidate, config: Config):
+    from picamera2.encoders import H264Encoder
+
+    options = {"bitrate": config.bitrate, "iperiod": config.keyframe_interval_frames}
+    if not candidate.needs_higher_level:
+        return H264Encoder(**options)
+
+    from picamera2.encoders.v4l2_encoder import V4L2Encoder
+    from videodev2 import V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_5_1
+
+    class Level51(V4L2Encoder):
+        # Runs between H264Encoder._start(), which chooses the settings, and
+        # V4L2Encoder._start(), which applies them.
+        def _start(self):
+            self._controls = [
+                control for control in self._controls if control[0] != V4L2_CID_MPEG_VIDEO_H264_LEVEL
+            ] + [(V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_5_1)]
+            super()._start()
+
+    class TallH264Encoder(H264Encoder, Level51):
+        pass
+
+    return TallH264Encoder(**options)
+
+
 def record(candidate: Candidate, config: Config, out_dir: str, seconds: float) -> dict:
     from picamera2 import Picamera2
-    from picamera2.encoders import H264Encoder
 
     tuning = Picamera2.load_tuning_file(config.tuning_file) if config.tuning_file else None
     picam2 = Picamera2(camera_num=config.camera_num, tuning=tuning)
@@ -204,10 +239,10 @@ def record(candidate: Candidate, config: Config, out_dir: str, seconds: float) -
         # The same path to the drive as a real recording, minus the microphone.
         writer = DriveWriter(path, BufferPool.for_config(config))
         output = audio.make_output(writer, None, config)
-        encoder = H264Encoder(bitrate=config.bitrate, iperiod=config.keyframe_interval_frames)
+        encoder = make_encoder(candidate, config)
         busy, total = cpu_times()
-        recording = True
         picam2.start_encoder(encoder, output)
+        recording = True
         time.sleep(seconds)
         busy_end, total_end = cpu_times()
         temp = read_cpu_temp_c()
@@ -268,18 +303,61 @@ def recorder_is_running() -> bool:
     return result.returncode == 0
 
 
-def compare(config: Config, out_dir: str, seconds: float) -> dict:
-    """Record every candidate into out_dir and write the report there."""
+def use_recorder_config() -> None:
+    """Test with the recorder's own settings; its service file sets this, a shell doesn't."""
+    path = os.path.join(REPO_DIR, "config.json")
+    if os.path.exists(path):
+        os.environ.setdefault("STEREOREC_CONFIG", path)
+
+
+def record_separately(candidate: Candidate, out_dir: str, seconds: float) -> dict:
+    """Record one candidate in a process of its own.
+
+    If the encoder refuses a size, it can stay blocked until the process that asked
+    ends, and every size after it would fail as well.
+    """
+    path = os.path.join(out_dir, f"{candidate.name}.json")
+    command = [sys.executable, os.path.abspath(__file__), "--only", candidate.name]
+    command += ["--out", out_dir, "--seconds", str(seconds)]
+    timeout = seconds + DRIVE_WAIT_S + OVERHEAD_S
+    try:
+        result = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": f"no result after {timeout:.0f} s"}
+    with open(os.path.join(out_dir, f"{candidate.name}.log"), "w", encoding="utf-8") as fh:
+        fh.write(result.stdout)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {"error": f"the test crashed (exit code {result.returncode})"}
+
+
+def record_only(name: str, config: Config, out_dir: str, seconds: float) -> int:
+    """The other end of record_separately()."""
+    candidate = next(c for c in CANDIDATES if c.name == name)
     # Always .ts: the clips are for comparing, and ffprobe reads them the same way.
     config = dataclasses.replace(config, video_container="ts")
+    try:
+        result = record(candidate, config, out_dir, seconds)
+    except Exception as exc:
+        traceback.print_exc()
+        result = {"error": f"{type(exc).__name__}: {exc}"}
+    with open(os.path.join(out_dir, f"{name}.json"), "w", encoding="utf-8") as fh:
+        json.dump(result, fh, indent=2)
+    sys.stdout.flush()
+    os._exit(0)  # a failed encoder's thread could keep the process alive
+
+
+def compare(out_dir: str, seconds: float) -> dict:
+    """Record every candidate into out_dir and write the report there."""
     results = {}
     report = []
     for number, candidate in enumerate(CANDIDATES, 1):
         print(f"[{number}/{len(CANDIDATES)}] {candidate.name}: recording {seconds:g} s ...")
-        try:
-            result = record(candidate, config, out_dir, seconds)
-        except Exception as exc:  # one bad size mustn't end the comparison
-            result = {"error": f"{type(exc).__name__}: {exc}"}
+        result = record_separately(candidate, out_dir, seconds)
         results[candidate.name] = result
         report.append(describe(candidate, result))
         print(report[-1])
@@ -307,7 +385,11 @@ def main() -> int:
     )
     parser.add_argument("--seconds", type=float, default=15, help="length of each clip (default 15)")
     parser.add_argument("--out", help="folder for the results (default: on the USB drive)")
+    parser.add_argument("--only", choices=[c.name for c in CANDIDATES], help=argparse.SUPPRESS)
     args = parser.parse_args()
+    use_recorder_config()
+    if args.only:
+        return record_only(args.only, Config.load(), args.out, args.seconds)
 
     if recorder_is_running():
         print("The recorder is using the camera. First run: sudo systemctl stop stereorec")
@@ -323,7 +405,7 @@ def main() -> int:
         out_dir = os.path.join(mount, SESSION_ROOT_NAME, "frame_size_tests", stamp)
     ensure_dir(out_dir)
 
-    compare(config, out_dir, args.seconds)
+    compare(out_dir, args.seconds)
     os.sync()
     print(f"\nResults are in {out_dir}")
     print("Start the recorder again with: sudo systemctl start stereorec")

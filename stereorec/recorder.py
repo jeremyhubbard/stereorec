@@ -31,6 +31,24 @@ _FINISH_WAIT_S = 2.0
 _BACKLOG_WARN_S = 5.0
 
 
+def _release_encoder(picam2, encoder) -> None:
+    """Free an encoder that failed to start. Picamera2 doesn't do that itself.
+
+    It would keep its share of the video hardware, and its thread would keep a CPU
+    core busy, so every later attempt would fail too.
+    """
+    active = getattr(picam2, "_encoders", None)
+    if isinstance(active, (set, list)) and encoder in active:
+        return  # it did start; closing the camera stops it
+    try:
+        encoder.stop()
+    except Exception as exc:
+        logger.warning("Could not stop the failed encoder cleanly: %s", exc)
+    device = getattr(encoder, "vd", None)
+    if device is not None and not device.closed:
+        device.close()
+
+
 class Recorder:
     def __init__(
         self,
@@ -76,7 +94,7 @@ class Recorder:
 
         index, filename = self._next_filename(session_dir)
         path = os.path.join(session_dir, filename)
-        output = None
+        encoder = output = None
         try:
             encoder = H264Encoder(
                 bitrate=self.config.bitrate, iperiod=self.config.keyframe_interval_frames
@@ -95,6 +113,8 @@ class Recorder:
             picam2.start_recording(encoder, output)
         except Exception:
             logger.exception("Failed to start recording")
+            if encoder is not None:
+                _release_encoder(picam2, encoder)
             if output is not None:
                 # picam2.close() doesn't stop outputs; a leftover ffmpeg would
                 # keep the microphone busy for the next attempt.

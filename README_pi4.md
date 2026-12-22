@@ -30,7 +30,7 @@ camera, and we encode a single H.264 stream — no synchronization between two e
 required. On startup the camera manager logs the libcamera enumeration and the advertised
 `sensor_modes`, and **refuses to start** if more than one camera appears (the single-stream
 assumption would otherwise silently capture one sensor). The combined resolution comes from
-`frame_width`/`frame_height` in `config.py` (default `2028x1520`) or, preferably, an
+`frame_width`/`frame_height` in `config.py` (default `2028x1080`) or, preferably, an
 exact advertised mode pinned via `sensor_mode_index` — see *Camera setup* below.
 
 ### Continuous recording (one-or-more files per session)
@@ -864,6 +864,10 @@ are clamped.
 everything past column 1920. At `2028` wide that's the outer 108 columns of the right eye, and the
 recorder's log still says `2028`. Check the file itself with `ffprobe`.
 
+**Frames with more than about 1152 rows are refused** (at 1920 wide) with Picamera2's usual settings:
+the encoder doesn't start at all. The likely reason is the H.264 level that Picamera2 asks for (4.2).
+The test below also tries taller frames at level 5.1.
+
 `tools/test_frame_size.py` records a short clip at several sizes that fit, with both eyes squeezed
 in whole, reports what was really saved, and names the best one: the most of the scene, then the
 most detail, at a steady 30 fps:
@@ -1205,7 +1209,7 @@ overrides in this order (later wins):
 **Camera / encoder**
 | Field | Default | Purpose |
 |---|---|---|
-| `frame_width` / `frame_height` | `2028` / `1520` | Combined capture size. Should match a real advertised sensor mode (on this HAT, typically one of the anamorphic 4:3 modes — see *Camera setup*). |
+| `frame_width` / `frame_height` | `2028` / `1080` | Combined capture size. Should match a real advertised sensor mode (on this HAT, typically one of the anamorphic 4:3 modes — see *Camera setup*). |
 | `framerate` | `30` | **No effect yet:** it isn't passed to the camera, so recording is always 30 fps. |
 | `bitrate` | `12000000` | H.264 target bitrate (bits/sec). |
 | `keyframe_interval_frames` | `30` | Encoder `iperiod`; one IDR/sec keeps the stream seekable. |

@@ -131,10 +131,11 @@ class Config:
     usb_poll_interval_s: float = 2.0
 
     # Camera / encoder
-    # A real mode of the IMX477 stereo HAT, so a missing or broken config file
-    # still records usable footage.
+    # A real mode of the IMX477 stereo HAT that is known to record on the Pi 4, so a
+    # missing or broken config file still gives usable footage. The Pi 4's encoder
+    # rejects taller frames with Picamera2's settings.
     frame_width: int = 2028
-    frame_height: int = 1520
+    frame_height: int = 1080
     framerate: int = 30
     bitrate: int = 12_000_000
     keyframe_interval_frames: int = 30

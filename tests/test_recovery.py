@@ -216,6 +216,17 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(self.ticks(1), [State.RECOVERING])
         self.assertEqual(self.app._restart_attempts, 0)
 
+    def test_journal_is_captured_once_for_a_burst_of_faults(self):
+        app = app_module.RecorderApp(Config())
+        with mock.patch.object(app_module.threading, "Thread") as thread:
+            for _ in range(5):
+                app._schedule_followup_journal_capture()
+        self.assertEqual(thread.call_count, 1)
+
+    def test_two_programs_can_probe_one_drive(self):
+        with mock.patch.object(util.os, "unlink", side_effect=FileNotFoundError):
+            self.assertTrue(util.is_writable_dir(self.drives["A"]))
+
     def test_watchdog_is_pinged_between_recovery_steps(self):
         self.app._tick()
         self.pings.reset_mock()
