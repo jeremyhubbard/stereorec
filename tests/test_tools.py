@@ -477,12 +477,12 @@ class HardwareTest(unittest.TestCase):
     def test_recorder_is_always_started_again(self):
         for outcome in (KeyboardInterrupt(), SystemExit(1), RuntimeError("bug")):
             calls = []
-            usb = mock.Mock()
-            usb.stop.side_effect = RuntimeError("stuck")
+            drives = mock.Mock()
+            drives.release.side_effect = RuntimeError("stuck")
             with mock.patch.multiple(
                 hardware_test,
                 systemctl=lambda *args, calls=calls: calls.append(args) or True,
-                UsbManager=lambda config, usb=usb: usb,
+                Drives=lambda config, names, drives=drives: drives,
                 run_steps=mock.Mock(side_effect=outcome),
             ), mock.patch.object(hardware_test.os, "geteuid", lambda: 0, create=True), mock.patch.object(
                 hardware_test.signal, "SIGHUP", 1, create=True
@@ -492,6 +492,101 @@ class HardwareTest(unittest.TestCase):
                 with self.assertRaises((RuntimeError, SystemExit)):
                     hardware_test.main()
             self.assertIn(("start", "stereorec"), calls[-2:])
+
+    def run_on_two_drives(self, present=("NEW", "BAK"), interrupt=None):
+        """Run all steps on fake drives that, as on the Pi, are only mounted while one
+        program manages them. Returns (exit code, systemctl calls, results, printed)."""
+        test = self
+        calls, active, env = [], [], {}
+        mounts = {name: os.path.join(self.dir, name) for name in present}
+        for mount in mounts.values():
+            os.mkdir(mount)
+
+        class FakeUsb:
+            def __init__(self, config):
+                self.config = config
+
+            def start(self):
+                test.assertEqual(active, [], "two programs manage the drives at once")
+                active.append(self)
+
+            def mounts(self):
+                return {n: mounts[n] for n in self.config.usb_labels() if n in mounts}
+
+            def stop(self):
+                active.remove(self)
+
+            def unmount_owned(self):
+                pass
+
+        def systemctl(*args):
+            calls.append(args)
+            if args[0] == "set-environment":
+                env.update(pair.split("=", 1) for pair in args[1:])
+            elif args[0] == "unset-environment":
+                for key in args[1:]:
+                    del env[key]
+            elif args == ("start", "stereorec") and env:
+                test.assertEqual(active, [], "the service can't mount the drives")
+                test.assertEqual(env["STEREOREC_ANY_USB_DRIVE"], "0")
+                name = env["STEREOREC_USB_LABEL"]
+                session = os.path.join(mounts[name], "STEREOREC", "session_" + name)
+                os.makedirs(os.path.join(session, "logs"))
+                with open(os.path.join(session, "logs", "stereorec.log"), "w") as fh:
+                    fh.write("log of " + name)
+                state = {"state": "SHUTDOWN", "recording_active": False, "video_files": []}
+                with open(os.path.join(session, "state.json"), "w") as fh:
+                    json.dump(state, fh)
+                later = time.time() + 5  # file times can be coarser than time.time()
+                os.utime(os.path.join(session, "state.json"), (later, later))
+                if interrupt:
+                    raise interrupt
+            return True
+
+        printed = io.StringIO()
+        with mock.patch.multiple(
+            hardware_test,
+            UsbManager=FakeUsb,
+            systemctl=systemctl,
+            shell=lambda command: "",
+            test_drive=lambda *args: {"tested": args[0]},
+            NAMED_DRIVES_WAIT_S=0.0,
+        ), mock.patch.object(frame_size, "compare", return_value={}), mock.patch.object(
+            hardware_test.os, "geteuid", lambda: 0, create=True
+        ), mock.patch.object(hardware_test.signal, "SIGHUP", 1, create=True), mock.patch.object(
+            hardware_test.signal, "signal"
+        ), mock.patch.object(
+            sys, "argv", ["x", "--drives", "NEW", "BAK", "--record-seconds", "0"]
+        ), contextlib.redirect_stdout(printed):
+            code = hardware_test.main()
+        self.assertEqual(active, [])
+        self.assertEqual(env, {}, "the override outlived the test")
+        self.assertIn(("start", "stereorec"), calls[-2:])
+        found = glob.glob(os.path.join(self.dir, "*", "STEREOREC", "hardware_tests", "*", "*"))
+        return code, calls, {os.path.basename(path): path for path in found}, printed.getvalue()
+
+    def test_both_named_drives_are_tested_and_recorded_on(self):
+        code, _, files, _ = self.run_on_two_drives()
+        self.assertEqual(code, 0)
+        with open(files["results.json"], encoding="utf-8") as fh:
+            results = json.load(fh)
+        for name in ("NEW", "BAK"):
+            self.assertEqual(results["drives"][name]["tested"], os.path.join(self.dir, name))
+            session = os.path.join(self.dir, name, "STEREOREC", "session_" + name)
+            self.assertEqual(results["recorder"][name]["session"], session)
+            with open(files[f"stereorec_{name}.log"]) as fh:
+                self.assertEqual(fh.read(), "log of " + name)
+
+    def test_missing_drive_stops_the_test_before_it_starts(self):
+        code, calls, files, printed = self.run_on_two_drives(present=("BAK",))
+        self.assertEqual((code, files), (1, {}))
+        self.assertIn("not writable: NEW", printed)
+        self.assertNotIn("set-environment", [call[0] for call in calls])
+
+    def test_interrupted_recording_leaves_no_override(self):
+        code, _, _, printed = self.run_on_two_drives(interrupt=KeyboardInterrupt())
+        self.assertEqual(code, 1)
+        self.assertIn("Interrupted", printed)
 
 
 class FailureReportTest(unittest.TestCase):

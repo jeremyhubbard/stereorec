@@ -29,6 +29,7 @@ _MONITOR_INTERVAL_S = 5.0
 _FINISH_WAIT_S = 2.0
 # Log it when this much footage is waiting for the drive.
 _BACKLOG_WARN_S = 5.0
+_CLOCK_STEP_S = 1.0
 
 
 def _release_encoder(picam2, encoder) -> None:
@@ -165,6 +166,7 @@ class Recorder:
         """
         writer = output.writer
         behind = False
+        clock = time.time() - time.monotonic()
         last_size: Optional[int] = None
         while not stop.wait(_MONITOR_INTERVAL_S):
             if writer.error is not None:
@@ -183,6 +185,11 @@ class Recorder:
                 self._raise_fault(stop, "drive_stuck" if writer.full else "no_growth")
                 return
             last_size = size
+
+            clock_now = time.time() - time.monotonic()
+            if abs(clock_now - clock) > _CLOCK_STEP_S:
+                logger.info("The system clock was corrected by %+.0f s", clock_now - clock)
+            clock = clock_now
 
             backlog = writer.seconds(writer.pending)
             if backlog > _BACKLOG_WARN_S:

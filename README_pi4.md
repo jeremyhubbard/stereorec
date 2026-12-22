@@ -1099,6 +1099,11 @@ system, and the service runs as root, so it can open the device.
 * **Stop cost.** With audio on, a stop takes about 2 s longer. ffmpeg's live mic input never
   reaches end-of-file, so after the video drains, ffmpeg is sent SIGTERM; it still writes a
   clean file.
+* **Clock corrections.** The Pi has no battery-backed clock, so it's wrong after power-up until the
+  network corrects it. If that happens while recording, the step is taken out of both streams
+  (`steady_timestamps` in `audio.py`). Forward steps under about 10 s stay in as a short freeze,
+  because they can't be told apart from a camera pause. The session folder keeps the name, and so
+  the date, it got before the correction.
 * **Sync.** Both streams are stamped with wall-clock time as ffmpeg receives them. Video
   arrives after the hardware encoder's latency, so audio may lead slightly. If ball kicks
   visibly lead or lag the sound, adjust `audio_sync_s` (negative = audio earlier).
@@ -1283,13 +1288,15 @@ overrides in this order (later wins):
 ## Testing & fault-injection
 
 ### On the Pi: test the real hardware
-One command tests the USB drives, the frame sizes and a real recording, and saves a report:
+One command tests the USB drives, the frame sizes and a real recording on each drive, and saves a
+report. Name the drives by label; the test stops right away if one is missing:
 ```bash
-sudo /opt/stereorec/venv/bin/python /opt/stereorec/tools/hardware_test.py
+sudo /opt/stereorec/venv/bin/python /opt/stereorec/tools/hardware_test.py --drives STEREOBAK STEREOREC1
 ```
-It takes about 12 minutes, stops the recorder while it runs, and starts it again at the end. Keep the
-camera still and pointed at something detailed. Results go to
-`STEREOREC/hardware_tests/<time>/` on the USB drive.
+It takes about 12 minutes for two drives, stops the recorder while it runs, and starts it again at the
+end. `config.json` isn't changed. Keep the camera still and pointed at something detailed. Results go
+to `STEREOREC/hardware_tests/<time>/` on the first drive you name. Without `--drives`, every USB drive
+gets the speed test, but only the recorder's usual drive gets a real recording.
 
 You can exercise most logic on a dev machine (Picamera2 absent → those subsystems
 degrade gracefully and log warnings) but full recording requires the Pi + cameras.

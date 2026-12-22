@@ -2,6 +2,8 @@
 
 import logging
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -59,6 +61,47 @@ class OutputTest(unittest.TestCase):
         output, proc, _ = self.start(exits_on="never")
         output.stop()
         self.assertEqual(proc.calls, ["term", "kill"])
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+class ClockCorrectionTest(unittest.TestCase):
+    """Real ffmpeg. The clock steps 2 s into a 4 s recording."""
+
+    def times(self, path, stream):
+        command = ["ffprobe", "-v", "error", "-select_streams", stream, "-of", "csv=p=0"]
+        command += ["-show_entries", "packet=pts_time", path]
+        lines = subprocess.run(command, capture_output=True, text=True, check=True).stdout.split()
+        return [float(line.strip(",")) for line in lines]
+
+    def record(self, step, video_only=False):
+        """(video times, audio times) after the clock, or only the camera, skips ``step`` s."""
+        options = audio.steady_timestamps(Config(), with_audio=True)
+        skip = f"setts=ts='PTS+(9000+if(gte(PTS*TB,2),{step},0))/TB',"
+        options[options.index("-bsf:v") + 1] = skip + options[options.index("-bsf:v") + 1]
+        if not video_only:
+            options[options.index("-bsf:a") + 1] = skip + options[options.index("-bsf:a") + 1]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "v.ts")
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=64x64:r=30:d=4"]
+                + ["-f", "lavfi", "-i", "sine=r=48000:d=4", "-c:v", "mpeg2video", "-bf", "0"]
+                + ["-c:a", "aac", *options, "-f", "mpegts", path],
+                check=True,
+            )
+            return self.times(path, "v:0"), self.times(path, "a:0")
+
+    def test_clock_steps_leave_no_hole_and_keep_sync(self):
+        for step in (25, 1383, 185_000, -3, -3600):
+            with self.subTest(step=step):
+                video, sound = self.record(step)
+                self.assertEqual(len(video), 120)
+                self.assertLess(max(b - a for a, b in zip(video, video[1:], strict=False)), 0.05)
+                self.assertGreater(min(b - a for a, b in zip(video, video[1:], strict=False)), 0)
+                self.assertLess(abs(video[-1] - sound[-1]), 0.1)
+
+    def test_camera_pause_is_kept(self):
+        video, _ = self.record(4, video_only=True)
+        self.assertAlmostEqual(video[-1] - video[0], 4 + 119 / 30, delta=0.05)
 
 
 class RecorderTest(unittest.TestCase):

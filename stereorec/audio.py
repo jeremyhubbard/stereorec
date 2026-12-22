@@ -41,6 +41,8 @@ _AUDIO_STOP_GRACE_S = 2.0
 _VIDEO_STOP_GRACE_S = 10.0
 # How long to wait after SIGTERM (and then after SIGKILL) for ffmpeg to exit.
 _EXIT_WAIT_S = 5.0
+# How long after a camera stall is noticed its recording can still be running.
+_STALL_MARGIN_S = 6.0
 
 try:
     from picamera2.outputs import FfmpegOutput
@@ -116,6 +118,30 @@ def _kill_with_parent() -> None:
         pass
 
 
+def steady_timestamps(config: Config, with_audio: bool) -> List[str]:
+    """ffmpeg options that keep a corrected system clock from leaving a hole in the video.
+
+    Both streams are timed by the system clock. The Pi has no battery-backed clock, so
+    it's wrong after power-up until the network corrects it, often by minutes or days.
+    Unhandled, the picture then freezes for that long, or ffmpeg drops everything.
+
+    A step back, or a step forward that's too long to be a camera stall, is replaced by
+    one frame. Real pauses have to stay, or the picture would run ahead of the sound.
+    """
+    longest_pause = config.frame_stall_threshold_s + _STALL_MARGIN_S
+
+    def rule(one_frame: str) -> str:
+        step = "PTS-PREV_INPTS"
+        return (
+            f"setts=ts='if(eq(N,0),PTS,PREV_OUTPTS+"
+            f"if(between({step},0,{longest_pause:g}/TB),{step},{one_frame}))'"
+        )
+
+    # Without the first option, ffmpeg itself drops everything after a step of over 30 h.
+    options = ["-dts_error_threshold", "1000000000", "-bsf:v", rule("1/30/TB")]
+    return options + (["-bsf:a", rule("PREV_INDURATION")] if with_audio else [])
+
+
 class RecorderFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
     """Picamera2 FfmpegOutput with its own start()/stop(), with or without ALSA audio.
 
@@ -170,6 +196,7 @@ class RecorderFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
             + video_input
             + audio_codec
             + ["-c:v", "copy"]
+            + steady_timestamps(config, with_audio=self.device is not None)
             + container
             + ["pipe:1"]
         )

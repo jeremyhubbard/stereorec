@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """Test the real camera, encoder, microphone and USB drives, and save one report.
 
-    sudo /opt/stereorec/venv/bin/python /opt/stereorec/tools/hardware_test.py
+    sudo /opt/stereorec/venv/bin/python /opt/stereorec/tools/hardware_test.py \\
+        --drives STEREOBAK STEREOREC1
 
-Takes about 12 minutes. It stops the recorder and always starts it again at the end,
-also after Ctrl-C or a lost SSH connection. Steps:
+--drives names the drives (by label) that must be tested, and makes a real recording on
+each. Without it, every USB drive gets the speed test and the recorder uses its usual one.
+
+Takes about 12 minutes for two drives. It stops the recorder and always starts it again
+at the end, also after Ctrl-C or a lost SSH connection. Steps:
 
 1. system    Versions, memory, drives and settings.
 2. drives    Every USB drive: top speed, then writing at the recording's pace to see
              how often, and for how long, the drive pauses.
 3. frames    tools/test_frame_size.py: which frame size keeps both eyes whole at 30 fps.
-4. recorder  The real service records for a few minutes and is stopped: gaps,
-             restarts, and whether the end of the video was saved.
+4. recorder  The real service records for a few minutes on each drive and is stopped:
+             gaps, restarts, and whether the end of the video was saved.
 
-Results go to STEREOREC/hardware_tests/<time>/ on the USB drive.
+Results go to STEREOREC/hardware_tests/<time>/ on the first drive.
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ BURST_MAX_S = 30.0  # a slow drive doesn't need the whole BURST_MB to be measure
 BURST_STEP = 4 * 2**20
 PAUSE_S = 0.25  # a write that takes longer counts as a pause
 DRIVES_WAIT_S = 8.0
+NAMED_DRIVES_WAIT_S = 30.0  # one may need a filesystem check first
 
 SYSTEM_COMMANDS = {
     "model": "tr -d '\\0' < /proc/device-tree/model",
@@ -77,6 +82,48 @@ def shell(command: str, timeout: float = 30) -> str:
 
 def systemctl(*args: str) -> bool:
     return subprocess.run(["systemctl", *args], timeout=150).returncode == 0
+
+
+# -- USB drives ----------------------------------------------------------------
+
+
+class Drives:
+    """The drives under test, mounted the way the recorder does it.
+
+    Only one program may manage them at a time: the recorder unmounts its drives when
+    it stops, which looks like a failed drive to anything else watching them.
+    """
+
+    def __init__(self, config: Config, names: List[str]) -> None:
+        self.names = names  # empty: every USB drive
+        if names:
+            config = dataclasses.replace(
+                config,
+                usb_label=names[0],
+                backup_usb_label=names[1] if len(names) > 1 else None,
+                use_any_usb_drive=False,
+            )
+        self._config = config
+        self._usb: Optional[UsbManager] = None
+
+    def attach(self) -> Dict[str, str]:
+        """Mount the drives, if they aren't yet, and return {name: mount}."""
+        if self._usb is None:
+            self._usb = UsbManager(self._config)
+            self._usb.start()
+            if self.names:
+                deadline = time.monotonic() + NAMED_DRIVES_WAIT_S
+                while time.monotonic() < deadline and not set(self.names) <= set(self._usb.mounts()):
+                    time.sleep(0.5)
+            else:
+                time.sleep(DRIVES_WAIT_S)
+        return self._usb.mounts()
+
+    def release(self) -> None:
+        usb, self._usb = self._usb, None
+        if usb is not None:
+            usb.stop()
+            usb.unmount_owned()
 
 
 # -- 2. drives -----------------------------------------------------------------
@@ -186,18 +233,47 @@ def check_session(session: str, stopped_at: float) -> dict:
     return result
 
 
-def test_recorder(mounts: Dict[str, str], seconds: float) -> dict:
-    began = time.time()
-    if not systemctl("start", SERVICE):
-        return {"error": "the service didn't start"}
-    print(f"  recording for {seconds:.0f} s ...")
-    time.sleep(seconds)
-    stopped_at = time.time()
-    clean = systemctl("stop", SERVICE)
-    stop_s = round(time.time() - stopped_at, 1)
+def record_on(drives: Drives, name: Optional[str], seconds: float) -> dict:
+    """Let the service record, on the named drive only, or on its usual one if None."""
+    override = {
+        "STEREOREC_USB_LABEL": name,
+        "STEREOREC_BACKUP_USB_LABEL": "",
+        "STEREOREC_ANY_USB_DRIVE": "0",  # no failover: a failing drive has to show
+    }
+    drives.release()  # the service mounts and unmounts them itself
+    try:
+        if name:
+            systemctl("set-environment", *(f"{key}={value}" for key, value in override.items()))
+        began = time.time()
+        if not systemctl("start", SERVICE):
+            return {"error": "the service didn't start"}
+        print(f"  {name or 'usual drive'}: recording for {seconds:.0f} s ...")
+        time.sleep(seconds)
+        stopped_at = time.time()
+        clean = systemctl("stop", SERVICE)
+        stop_s = round(time.time() - stopped_at, 1)
+    finally:
+        if name:
+            systemctl("unset-environment", *override)
+    mounts = drives.attach()
+    if name:
+        mounts = {key: mount for key, mount in mounts.items() if key == name}
     session = newest_session(mounts, began)
     result = check_session(session, stopped_at) if session else {"error": "no session was saved"}
     return {"stopped_cleanly": clean, "stop_took_s": stop_s, **result}
+
+
+def test_recorder(drives: Drives, seconds: float) -> Dict[str, dict]:
+    results = {}
+    for name in drives.names or [None]:
+        try:
+            result = record_on(drives, name, seconds)
+        except Exception as exc:  # the other drive is still worth testing
+            traceback.print_exc()
+            result = {"error": f"{type(exc).__name__}: {exc}"}
+        results[name or "usual drive"] = result
+        print(json.dumps(result, indent=2))
+    return results
 
 
 # ------------------------------------------------------------------------------
@@ -208,22 +284,31 @@ def _exit_on_signal(signum, frame) -> None:
     sys.exit(1)  # runs the clean-up in main()
 
 
-def run_steps(args: argparse.Namespace, config: Config, usb: UsbManager) -> int:
-    time.sleep(DRIVES_WAIT_S)  # the first poll mounts the drives
-    mounts = usb.mounts()
-    if not mounts:
-        print("No usable USB drive found.")
+def output_dir(mounts: Dict[str, str], stamp: str) -> str:
+    """The results folder: on the first drive, or on the SD card if none is left."""
+    root = next(iter(mounts.values()), "/var/tmp")
+    path = os.path.join(root, SESSION_ROOT_NAME, "hardware_tests", stamp)
+    ensure_dir(path)
+    return path
+
+
+def run_steps(args: argparse.Namespace, config: Config, drives: Drives) -> int:
+    mounts = drives.attach()
+    print("Drives found:", ", ".join(f"{k} at {v}" for k, v in mounts.items()) or "none")
+    missing = [name for name in drives.names if name not in mounts]
+    if missing or not mounts:
+        print(f"Not found, or not writable: {', '.join(missing) or 'any USB drive'}")
+        print(shell("lsblk -o NAME,MODEL,FSTYPE,LABEL,SIZE,MOUNTPOINT"))
         return 1
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_dir = os.path.join(next(iter(mounts.values())), SESSION_ROOT_NAME, "hardware_tests", stamp)
-    ensure_dir(out_dir)
+    out_dir = output_dir(mounts, stamp)
     results: dict = {"mounts": mounts, "config": dataclasses.asdict(config)}
 
     steps = {
         "system": lambda: {name: shell(cmd) for name, cmd in SYSTEM_COMMANDS.items()},
         "drives": lambda: test_drives(config, mounts, args.drive_seconds),
         "frames": lambda: test_frame_size.compare(out_dir, args.clip_seconds),
-        "recorder": lambda: test_recorder(mounts, args.record_seconds),
+        "recorder": lambda: test_recorder(drives, args.record_seconds),
     }
     for number, (name, step) in enumerate(steps.items(), 1):
         print(f"\n[{number}/{len(steps)}] {name}")
@@ -233,24 +318,31 @@ def run_steps(args: argparse.Namespace, config: Config, usb: UsbManager) -> int:
             traceback.print_exc()
             results[name] = {"error": f"{type(exc).__name__}: {exc}"}
         # After every step, so an interrupted test still leaves something.
+        out_dir = output_dir(drives.attach(), stamp)
         with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
             json.dump(results, fh, indent=2)
     with open(os.path.join(out_dir, "kernel.log"), "w", encoding="utf-8") as fh:
         fh.write(shell("dmesg -T"))
-    log = os.path.join(results["recorder"].get("session", ""), "logs", "stereorec.log")
-    if os.path.isfile(log):
-        shutil.copyfile(log, os.path.join(out_dir, "stereorec.log"))
-    print(json.dumps(results["recorder"], indent=2))
+    for name, result in results["recorder"].items():
+        log = os.path.join(result.get("session", ""), "logs", "stereorec.log")
+        if os.path.isfile(log):
+            copy = f"stereorec_{name.replace(' ', '_')}.log"
+            shutil.copyfile(log, os.path.join(out_dir, copy))
     print(f"\nDone. Copy this folder: {out_dir}")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Test the camera, encoder, mic and USB drives.")
+    parser.add_argument(
+        "--drives", nargs="+", default=[], metavar="LABEL", help="one or two drives to test"
+    )
     parser.add_argument("--drive-seconds", type=float, default=90, help="per drive (default 90)")
     parser.add_argument("--clip-seconds", type=float, default=15, help="per frame size (default 15)")
-    parser.add_argument("--record-seconds", type=float, default=300, help="real recording (default 300)")
+    parser.add_argument("--record-seconds", type=float, default=150, help="per real recording (default 150)")
     args = parser.parse_args()
+    if len(args.drives) > 2 or len(set(args.drives)) != len(args.drives):
+        parser.error("--drives takes one or two different labels")
     if os.geteuid() != 0:
         print("Run this with sudo.")
         return 1
@@ -261,17 +353,14 @@ def main() -> int:
     config = Config.load()
     # An update partway through would restart the recorder and take the camera.
     timer_was_on = systemctl("is-active", "--quiet", UPDATE_TIMER)
-    usb = UsbManager(config)
-    usb_started = False
+    drives = Drives(config, args.drives)
     try:
         if timer_was_on:
             systemctl("stop", UPDATE_TIMER)
         if not systemctl("stop", SERVICE):
             print("Could not stop the recorder.")
             return 1
-        usb.start()
-        usb_started = True
-        return run_steps(args, config, usb)
+        return run_steps(args, config, drives)
     except KeyboardInterrupt:
         print("\nInterrupted.")
         return 1
@@ -279,9 +368,7 @@ def main() -> int:
         print("Starting the recorder again ...")
         try:
             systemctl("stop", SERVICE)  # if interrupted while it was recording
-            if usb_started:
-                usb.stop()
-                usb.unmount_owned()
+            drives.release()
         finally:
             systemctl("start", SERVICE)
             if timer_was_on:
