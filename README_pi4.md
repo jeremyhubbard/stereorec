@@ -1104,8 +1104,8 @@ system, and the service runs as root, so it can open the device.
   clean file.
 * **Clock corrections.** The Pi has no battery-backed clock, so it's wrong after power-up until the
   network corrects it. If that happens while recording with a microphone, the recorder continues in
-  a new file (`video_2.ts`, ...) within a few seconds, because ffmpeg can't keep sound and picture
-  together across the step. That isn't counted as a failure. The log says `The system clock was
+  a new file (`video_2.ts`, ...), because ffmpeg can't keep sound and picture together across the
+  step. About 7 s of footage is missing between the two files (measured 2026-12-22). That isn't counted as a failure. The log says `The system clock was
   corrected by ...`. Without a microphone the file simply continues, with the step taken out
   (`steady_timestamps` in `audio.py`). Forward steps under about 10 s then stay in as a short
   freeze, because they can't be told apart from a camera pause. The session folder keeps the name,
