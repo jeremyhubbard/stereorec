@@ -28,6 +28,8 @@ from stereorec.usb_manager import (  # noqa: E402
 
 def main() -> int:
     config = Config.load()
+    for problem in config.problems:
+        print(f"WARNING: config: {problem}", file=sys.stderr)
     labels = config.usb_labels()
     drives = list_usb_drives(config)
     if not drives:

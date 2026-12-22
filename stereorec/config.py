@@ -5,20 +5,101 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
 import os
-from typing import Dict, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, get_type_hints
 
 logger = logging.getLogger(__name__)
 
 _TRUE_STRINGS = {"1", "true", "yes", "on"}
 
 
+# Limits a value must meet beyond having the right type.
+_POSITIVE_FIELDS = {
+    "frame_width",
+    "frame_height",
+    "framerate",
+    "bitrate",
+    "keyframe_interval_frames",
+    "audio_samplerate",
+    "audio_channels",
+    "audio_bitrate",
+    "usb_poll_interval_s",
+    "frame_stall_threshold_s",
+    "frame_monitor_interval_s",
+    "max_camera_restart_attempts",
+    "temp_poll_interval_s",
+    "main_loop_interval_s",
+    "log_max_bytes",
+}
+_NOT_NEGATIVE_FIELDS = {"min_free_mb", "low_space_warn_mb", "sensor_mode_index", "led_count"}
+_CHOICES = {"video_container": ("ts", "mp4")}
+
+_COLOR = Tuple[int, int, int]
+
+
 def _env_bool(value: str) -> bool:
     return value.strip().lower() in _TRUE_STRINGS
 
 
+def _checked(name: str, value: Any, expected: Any) -> Any:
+    """``value`` from JSON as the type field ``name`` expects, or ValueError saying what it needs."""
+    value = _converted(value, expected)
+    if name in _POSITIVE_FIELDS and value <= 0:
+        raise ValueError("must be greater than 0")
+    if name in _NOT_NEGATIVE_FIELDS and value is not None and value < 0:
+        raise ValueError("must not be negative")
+    if name in _CHOICES and value not in _CHOICES[name]:
+        raise ValueError("must be one of: " + ", ".join(_CHOICES[name]))
+    return value
+
+
+def _converted(value: Any, expected: Any) -> Any:
+    # Explicit about bool: in Python, True is also an int.
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(value, float) and not math.isfinite(value):
+        is_number = False  # Python's JSON parser accepts Infinity, NaN and 1e999
+    if expected is bool:
+        if isinstance(value, bool):
+            return value
+        raise ValueError("must be true or false, without quotes")
+    if expected is int:
+        if is_number and value == int(value):
+            return int(value)
+        raise ValueError("must be a whole number, without quotes")
+    if expected is float:
+        if is_number:
+            return float(value)
+        raise ValueError("must be a number, without quotes")
+    if expected is str:
+        if isinstance(value, str):
+            return value
+        raise ValueError("must be text in quotes")
+    if expected in (Optional[str], Optional[int]):
+        return None if value is None else _converted(value, str if expected == Optional[str] else int)
+    if expected == Tuple[str, ...]:
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return tuple(value)
+        raise ValueError('must be a list of texts, like ["a", "b"]')
+    if expected == _COLOR:
+        if isinstance(value, list) and len(value) == 3:
+            color = tuple(_converted(part, int) for part in value)
+            if all(0 <= part <= 255 for part in color):
+                return color
+        raise ValueError("must be a color, like [60, 0, 0], with values from 0 to 255")
+    if expected == Dict[str, _COLOR]:
+        if isinstance(value, dict):
+            return {key: _converted(color, _COLOR) for key, color in value.items()}
+        raise ValueError('must map names to colors, like {"IDLE": [0, 60, 0]}')
+    raise TypeError(f"no check for config type {expected}")
+
+
 @dataclasses.dataclass
 class Config:
+    # What load() found wrong, as readable messages. Not a setting: ClassVar keeps
+    # it out of the dataclass fields.
+    problems: ClassVar[List[str]] = []
+
     # Storage / USB
     usb_label: str = "STEREOREC"
     # Optional second drive, by label; None means no labelled backup. Recording
@@ -47,15 +128,15 @@ class Config:
     min_free_mb: int = 1024
     low_space_warn_mb: int = 2048
     usb_poll_interval_s: float = 2.0
-    safe_mode_stop_on_usb_loss: bool = True
 
     # Camera / encoder
-    frame_width: int = 2560
-    frame_height: int = 720
+    # A real mode of the IMX477 stereo HAT, so a missing or broken config file
+    # still records usable footage.
+    frame_width: int = 2028
+    frame_height: int = 1520
     framerate: int = 30
     bitrate: int = 12_000_000
     keyframe_interval_frames: int = 30
-    prefer_hardware_encoder: bool = True
     camera_num: int = 0
     expected_camera_count: int = 1
     tuning_file: Optional[str] = None
@@ -128,16 +209,26 @@ class Config:
 
     @classmethod
     def load(cls) -> "Config":
+        """Defaults, then the JSON file, then environment variables.
+
+        Never raises. Anything wrong goes to ``problems``: logging is set up from
+        this config, so nothing logged from here would reach the log file.
+        """
         config = cls()
+        config.problems = []
         config._apply_json_overrides()
         config._apply_env_overrides()
         if config.backup_usb_label and config.backup_usb_label == config.usb_label:
-            logger.warning(
-                "backup_usb_label is the same as usb_label (%r) -- ignoring it; "
-                "give the backup drive a different label",
-                config.usb_label,
+            config.problems.append(
+                f"backup_usb_label is the same as usb_label ({config.usb_label!r}) -- "
+                "ignoring it; give the backup drive a different label"
             )
         return config
+
+    def log_problems(self) -> None:
+        """Log what load() found wrong. Call once logging is set up."""
+        for problem in self.problems:
+            logger.error("Config: %s", problem)
 
     def usb_labels(self) -> Tuple[str, ...]:
         """Drive labels in priority order: the primary, then the backup if one is set."""
@@ -153,25 +244,32 @@ class Config:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except OSError as exc:
-            logger.warning("Could not read config file %s: %s -- using defaults", path, exc)
+            self.problems.append(f"could not read {path} ({exc}) -- using defaults for everything")
             return
         except ValueError as exc:
-            logger.error(
-                "Config file %s is not valid JSON (%s) -- ignoring it entirely and using "
-                "defaults for every field, not just the invalid part",
-                path,
-                exc,
+            self.problems.append(
+                f"{path} is not valid JSON ({exc}) -- ignoring the whole file and using "
+                "defaults for everything"
             )
             return
         if not isinstance(data, dict):
-            logger.error("Config file %s must contain a JSON object -- using defaults", path)
+            self.problems.append(
+                f"{path} must contain a JSON object, {{...}} -- using defaults for everything"
+            )
             return
-        valid_fields = {f.name for f in dataclasses.fields(self)}
+        types = get_type_hints(type(self))
+        fields = {f.name for f in dataclasses.fields(self)}
         for key, value in data.items():
-            if key in valid_fields:
-                setattr(self, key, value)
-            else:
-                logger.warning("Ignoring unknown config field %r in %s", key, path)
+            if key not in fields:
+                self.problems.append(f"ignoring unknown setting {key!r} in {path}")
+                continue
+            try:
+                setattr(self, key, _checked(key, value, types[key]))
+            except ValueError as exc:
+                self.problems.append(
+                    f"ignoring {key} = {json.dumps(value)}: it {exc} -- using the default, "
+                    f"{json.dumps(getattr(self, key))}"
+                )
 
     def _apply_env_overrides(self) -> None:
         if "STEREOREC_USB_LABEL" in os.environ:

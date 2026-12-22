@@ -6,7 +6,6 @@ logged no-op everywhere -- a flaky strip must never affect recording.
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 from stereorec.config import Config
 from stereorec.states import State
@@ -31,9 +30,6 @@ class LedManager:
     def __init__(self, config: Config):
         self.config = config
         self._strip = None
-
-    def _active(self) -> bool:
-        return self.config.led_enabled and NEOPIXEL_AVAILABLE
 
     def open(self) -> bool:
         if not self.config.led_enabled:

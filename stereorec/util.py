@@ -9,6 +9,9 @@ import subprocess
 import tempfile
 from typing import Any, Optional
 
+# Folder on each USB drive that holds the session folders and the tools' logs.
+SESSION_ROOT_NAME = "STEREOREC"
+
 THERMAL_ZONE_PATH = "/sys/class/thermal/thermal_zone0/temp"
 
 

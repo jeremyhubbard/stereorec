@@ -17,9 +17,7 @@ Usage: check_service_health.py   (no arguments)
 from __future__ import annotations
 
 import logging
-import logging.handlers
 import os
-import shutil
 import subprocess
 import sys
 
@@ -27,8 +25,7 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_DIR)
 
 from stereorec.config import Config  # noqa: E402
-from stereorec.usb_manager import resolve_mount  # noqa: E402
-from stereorec.util import ensure_dir  # noqa: E402
+from stereorec.tool_logs import copy_to_usb, setup_logging  # noqa: E402
 
 logger = logging.getLogger("check_service_health")
 
@@ -36,42 +33,6 @@ LOG_FILENAME = "stereorec-health.log"
 HEALTH_LOG_SUBDIR = "health_logs"
 SERVICE_NAME = "stereorec"
 SHOW_PROPS = "ActiveState,SubState,Result,InactiveEnterTimestamp,NRestarts"
-
-
-def setup_logging(config: Config) -> None:
-    root = logging.getLogger()
-    root.setLevel(getattr(logging, config.log_level.upper(), logging.INFO))
-    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-
-    console = logging.StreamHandler()
-    console.setFormatter(fmt)
-    root.addHandler(console)
-
-    try:
-        ensure_dir(config.fallback_log_dir)
-        path = os.path.join(config.fallback_log_dir, LOG_FILENAME)
-        handler = logging.handlers.RotatingFileHandler(
-            path, maxBytes=config.log_max_bytes, backupCount=config.log_backup_count
-        )
-        handler.setFormatter(fmt)
-        root.addHandler(handler)
-    except OSError as exc:
-        logger.warning("Could not attach RAM log handler: %s", exc)
-
-
-def flush_log_to_usb(config: Config) -> None:
-    mount = resolve_mount(config)
-    if not mount:
-        return
-    src = os.path.join(config.fallback_log_dir, LOG_FILENAME)
-    if not os.path.isfile(src):
-        return
-    dest_dir = os.path.join(mount, "STEREOREC", HEALTH_LOG_SUBDIR)
-    try:
-        ensure_dir(dest_dir)
-        shutil.copyfile(src, os.path.join(dest_dir, LOG_FILENAME))
-    except OSError as exc:
-        logger.warning("Could not copy health log to USB: %s", exc)
 
 
 def _systemctl_show(props: str) -> dict:
@@ -95,7 +56,7 @@ def _systemctl_show(props: str) -> dict:
 
 def main() -> int:
     config = Config.load()
-    setup_logging(config)
+    setup_logging(config, LOG_FILENAME)
 
     props = _systemctl_show(SHOW_PROPS)
     active_state = props.get("ActiveState", "unknown")
@@ -108,7 +69,7 @@ def main() -> int:
         # "ran every few minutes and stereorec was fine every time" -- exactly
         # the ambiguity check_for_update.py had for its own no-op path.
         logger.info("stereorec.service is active (sub_state=%s)", sub_state)
-        flush_log_to_usb(config)
+        copy_to_usb(config, LOG_FILENAME, HEALTH_LOG_SUBDIR)
         return 0
 
     since = props.get("InactiveEnterTimestamp") or "unknown"
@@ -136,7 +97,7 @@ def main() -> int:
             since,
         )
 
-    flush_log_to_usb(config)
+    copy_to_usb(config, LOG_FILENAME, HEALTH_LOG_SUBDIR)
     return 1
 
 

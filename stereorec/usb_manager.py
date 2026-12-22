@@ -54,6 +54,11 @@ _EXT_MOUNT_OPTIONS = "noatime,errors=remount-ro"
 _SYSTEM_MOUNTPOINTS = ("/", "/boot", "/boot/firmware")
 _PORT_RE = re.compile(r"^\d+-\d+(\.\d+)*$")
 _MOUNT_TIMEOUT_S = 30
+# At shutdown, how long a running e2fsck may take to finish, and then how long to
+# wait after asking it to stop. Must fit in the service's TimeoutStopSec.
+_FSCK_FINISH_S = 15
+_FSCK_CANCEL_S = 10
+_FSCK_CANCELED = 32  # e2fsck exit code bit
 
 
 @dataclasses.dataclass(frozen=True)
@@ -290,6 +295,7 @@ class UsbManager:
         self._fsck_lock = threading.Lock()
         self._fsck_running: Set[Tuple[str, str]] = set()
         self._fsck_results: Dict[Tuple[str, str], bool] = {}
+        self._fsck_procs: Set[subprocess.Popen] = set()
         # Log-once bookkeeping, poller thread only.
         self._dup_labels_warned: Tuple[str, ...] = ()
         self._unwritable_warned: Set[str] = set()
@@ -302,17 +308,41 @@ class UsbManager:
     def stop(self) -> None:
         self._stop.set()
         self._thread.join(timeout=5)
+        self._finish_fsck()
+
+    def _finish_fsck(self) -> None:
+        """Let running e2fsck processes end cleanly before this process exits.
+
+        Once it has, systemd kills whatever is left in the service outright
+        (KillMode=mixed), and that could cut a repair off halfway. On SIGTERM
+        e2fsck stops by itself at a safe point instead.
+        """
+        with self._fsck_lock:
+            procs = list(self._fsck_procs)
+        if not procs:
+            return
+        logger.info("Waiting up to %ds for e2fsck to finish", _FSCK_FINISH_S)
+        if self._wait_all(procs, _FSCK_FINISH_S):
+            return
+        logger.warning("e2fsck is still running -- asking it to stop at a safe point")
+        for proc in procs:
+            proc.terminate()
+        if not self._wait_all(procs, _FSCK_CANCEL_S):
+            logger.error("e2fsck did not stop -- it will be killed when the service exits")
+
+    @staticmethod
+    def _wait_all(procs: List[subprocess.Popen], timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while any(proc.poll() is None for proc in procs):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        return True
 
     def mounts(self) -> Dict[str, str]:
         """Snapshot of the usable drives, in priority order: {drive id: mount path}."""
         with self._lock:
             return dict(self._mounts)
-
-    @property
-    def is_present(self) -> bool:
-        """True if at least one recording drive is mounted and writable."""
-        with self._lock:
-            return bool(self._mounts)
 
     def unmount_owned(self) -> None:
         """Unmount every drive StereoRec mounted. Call only after stop()."""
@@ -564,22 +594,42 @@ class UsbManager:
 
         -p ("preen") makes only the repairs that are safe without a human, the
         same ones the OS makes at boot. Its exit code is a bit mask: 1/2 =
-        errors fixed, 4 = errors left unfixed, 8+ = couldn't run. No timeout on
+        errors fixed, 4 = errors left unfixed, 32 = stopped early, other = couldn't run. No timeout on
         purpose: see _fsck_gate.
         """
         start = time.monotonic()
         try:
-            result = subprocess.run(["e2fsck", "-p", drive.device], capture_output=True, text=True)
+            with self._fsck_lock:
+                if self._stop.is_set():
+                    return False  # shutting down; it's checked again next time
+                proc = subprocess.Popen(
+                    ["e2fsck", "-p", drive.device],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                self._fsck_procs.add(proc)
+            try:
+                output = proc.communicate()[0].strip()
+            finally:
+                with self._fsck_lock:
+                    self._fsck_procs.discard(proc)
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("Could not run e2fsck on %s (%s) -- mounting without a check", drive.device, exc)
             return True
 
         elapsed = time.monotonic() - start
-        code = result.returncode
-        output = "\n".join(s for s in (result.stdout.strip(), result.stderr.strip()) if s)
+        code = proc.returncode
         if code == 0:
             logger.info("e2fsck: %s is clean (%.1fs)", drive.device, elapsed)
             return True
+        if code & _FSCK_CANCELED:
+            logger.warning(
+                "e2fsck on %s was stopped before it finished -- not mounting the drive; it's "
+                "checked again next time",
+                drive.device,
+            )
+            return False
         if code & 4:
             logger.error(
                 "e2fsck found errors on %s that it can't fix safely -- NOT mounting it, so "

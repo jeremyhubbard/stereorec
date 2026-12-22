@@ -32,6 +32,10 @@ WatchdogSec=60
 # service. See README_pi4.md's "Diagnosing watchdog/crash restarts".
 ExecStopPost=-/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || exec systemctl --no-block start "stereorec-failure-report@$$SERVICE_RESULT.service"'
 KillSignal=SIGTERM
+# Send SIGTERM to the app only. By default ffmpeg gets it at the same moment and
+# can quit while the app is still sending it the last frames. The app stops ffmpeg
+# itself; anything still running once the app has exited is killed.
+KillMode=mixed
 TimeoutStopSec=90
 StandardOutput=journal
 StandardError=journal

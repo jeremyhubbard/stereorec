@@ -70,6 +70,11 @@ def probe_size(path: str) -> Tuple[int, int]:
     return int(streams[0]["width"]), int(streams[0]["height"])
 
 
+def corrected_width(width: int, squeeze: float) -> int:
+    """Un-squeezed width, rounded to an even number (H.264 can't encode odd sizes)."""
+    return 2 * round(width * squeeze / 2)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("input", help="Path to the recorded video (e.g. video.ts)")
@@ -92,13 +97,16 @@ def main() -> int:
     if not os.path.isfile(args.input):
         eprint(f"ERROR: not a file: {args.input}")
         return 2
+    if args.target_width is not None and args.target_width % 2:
+        eprint(f"ERROR: --target-width must be even (H.264 can't encode {args.target_width})")
+        return 2
 
     width, height = probe_size(args.input)
     if args.target_width is not None:
         target_width = args.target_width
     else:
         squeeze = args.squeeze if args.squeeze is not None else DEFAULT_SQUEEZE
-        target_width = round(width * squeeze)
+        target_width = corrected_width(width, squeeze)
 
     output = args.output or (os.path.splitext(args.input)[0] + "_corrected.mp4")
 

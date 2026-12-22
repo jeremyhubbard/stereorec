@@ -30,7 +30,7 @@ camera, and we encode a single H.264 stream — no synchronization between two e
 required. On startup the camera manager logs the libcamera enumeration and the advertised
 `sensor_modes`, and **refuses to start** if more than one camera appears (the single-stream
 assumption would otherwise silently capture one sensor). The combined resolution comes from
-`frame_width`/`frame_height` in `config.py` (placeholder `2560x720`) or, preferably, an
+`frame_width`/`frame_height` in `config.py` (default `2028x1520`) or, preferably, an
 exact advertised mode pinned via `sensor_mode_index` — see *Camera setup* below.
 
 ### Continuous recording (one-or-more files per session)
@@ -93,7 +93,7 @@ and periodically while recording):
 ### Crash recovery on boot
 Every start uses a **new** `session_id` (boot timestamp) and never resumes into a previous
 session folder. Before settling into `IDLE`, the orchestrator inspects past runs for
-observability (`_setup_session` in `app.py`):
+observability (`_check_previous_sessions` in `app.py`):
 
 * A prior `state.json` showing `recording_active: true` is logged as a warning (the previous
   run ended while it was still recording), but it changes nothing — previous session
@@ -111,7 +111,7 @@ The six states (`stereorec/states.py`) and what each means:
 | `IDLE` | Healthy and ready, but not recording (no intent, no USB, or low space). |
 | `RECORDING` | Camera streaming and the recorder is writing the session video file. |
 | `RECOVERING` | A fault was detected (USB loss, stall, encoder fault) or recording is wanted but conditions aren't yet met; the orchestrator is retrying. |
-| `ERROR` | Recovery attempts exhausted. The orchestrator still keeps self-healing (the attempt counter is reset) so it can return to `RECORDING` if hardware recovers. |
+| `ERROR` | Recovery attempts exhausted. The orchestrator still keeps self-healing so it can return to `RECORDING` if hardware recovers. After 5 failures in a row (starts that failed, or recordings that broke), it stays here between attempts until recording has run for 60 s without a problem. |
 | `SHUTDOWN` | Terminal; graceful shutdown in progress. Reachable from any state. |
 
 Transitions are **not** strictly linear. The allowed set (enforced by `transition_allowed`;
@@ -133,32 +133,29 @@ transition, on `recording_active` changes, and periodically while recording.
 
 ### Threading model
 There is exactly **one** thread that mutates the recording pipeline and state — the
-orchestrator (`RecorderApp._main_loop` in `app.py`). Every other thread only sets
-thread-safe flags or enqueues commands, which the orchestrator drains each tick. This is
+orchestrator (`RecorderApp.run` in `app.py`). Every other thread only sets
+thread-safe flags, which the orchestrator drains each tick. This is
 the core invariant that prevents state drift.
 
 | Thread (name) | Owner | Responsibility | How it talks to the orchestrator |
 |---|---|---|---|
-| main / orchestrator | `app.py` | the single tick loop: drains commands, handles faults, drives state, pets the watchdog | — |
+| main / orchestrator | `app.py` | the single tick loop: handles faults, drives state, pets the watchdog | — |
 | `usb-poller` | `usb_manager.py` | every `usb_poll_interval_s`: finds USB drives, mounts unmounted ones, cleans up dead mounts | publishes a thread-safe, priority-ordered `{drive id: mount_path}` snapshot of writable drives; the orchestrator reads `mounts()` on its own thread and picks the drive |
 | `frame-health` | `camera_manager.py` | a monitor that flags a stall if no frame arrives for `frame_stall_threshold_s` | `set_stall_callback` → sets `_stall_pending` flag |
-| `recorder` | `recorder.py` | the session video write loop | `on_saved` / `on_fault` callbacks → sets `_fault_pending` flag |
+| `recorder` | `recorder.py` | watches the recording: ffmpeg alive, file growing, footage flushed | `on_fault` callback → sets `_fault_pending` flag |
 
 The camera's own `pre_callback` (run by Picamera2 inside libcamera's thread) also fires per
-frame; it does nothing but bump a counter + timestamp for the frame-health monitor.
+frame; it does nothing but update a timestamp for the frame-health monitor.
 
 ### The orchestrator tick
-`_main_loop` runs every `main_loop_interval_s` (0.5 s) and performs, in order:
+`_tick()` runs every `main_loop_interval_s` (0.5 s) and performs, in order:
 
-1. `_drain_commands()` — apply any queued control commands and set the record intent
-   (`_want_record`). In this build the intent is driven by `auto_start`, so the queue is
-   normally empty.
-2. `_handle_faults()` — atomically read+clear the `_stall_pending` / `_fault_pending` flags;
+1. `_handle_faults()` — atomically read+clear the `_stall_pending` / `_fault_pending` flags;
    if either is set, enter `RECOVERING` and tear down the pipeline.
-3. `_drive_state()` — reconcile actual state toward intent: if USB is absent → safe-stop and
+2. `_drive_state()` — reconcile actual state toward intent: if USB is absent → safe-stop and
    `IDLE`/`RECOVERING`; if a session dir isn't built yet → build it; gate on free space;
-   then `_ensure_recording()` or `_ensure_stopped()` depending on `_want_record`.
-4. Pet the systemd watchdog (`WATCHDOG=1`), every tick and also between the slow steps of a
+   then `_ensure_recording()` or `_ensure_stopped()` depending on `_want_record` (set from `auto_start`).
+3. Pet the systemd watchdog (`WATCHDOG=1`), every tick and also between the slow steps of a
    stop or restart, so a slow but healthy recovery isn't killed. If any step above hangs, the
    pings stop and systemd restarts the process.
 
@@ -167,15 +164,15 @@ loop error transitions to `ERROR` and the process exits non-zero for systemd to 
 
 ### Recovery model
 Worker threads (USB poller, frame-health monitor) never touch the pipeline directly;
-they raise thread-safe flags / enqueue commands. The orchestrator drains these each tick
+they raise thread-safe flags. The orchestrator drains these each tick
 and drives **actual** state toward the **intent** (`_want_record`) given current
 conditions. On any fault:
 
 | Fault | Detection | Action |
 |---|---|---|
 | USB removed | poller marks mount gone (write-probe also catches stale mounts) | safe-stop (finalizing the current file); continue on the backup drive in a **new** file if one is configured and present (see [Backup drive failover](#backup-drive-failover)), otherwise `RECOVERING` and auto-resume into a **new** video file on reinsert |
-| Camera stall | frame-health monitor: no frame for `frame_stall_threshold_s` | `CAMERA_STALL`, restart camera pipeline, resume into a new video file |
-| Encoder/recorder fault | recorder loop exception / empty output | `CAMERA_ERROR`, tear down + retry (bounded, then `ERROR` but keeps self-healing) |
+| Camera stall | frame-health monitor: no frame for `frame_stall_threshold_s` | log `Camera stall detected`, restart camera pipeline, resume into a new video file |
+| Encoder/recorder fault | ffmpeg exits, or the file is missing or stops growing | log `Recording fault (...)`, tear down + retry (bounded, then `ERROR` but keeps self-healing) |
 | Process crash / power loss | systemd `Restart=always`; boot reconciliation | start a new session; every already-finalized file stays playable, at most the last one is truncated at the crash point |
 | Process hang | systemd `WatchdogSec` (sd_notify pings stop) | systemd restarts the process; `stereorec-failure-report@.service` also fires (see [Diagnosing watchdog/crash restarts](#diagnosing-watchdogcrash-restarts)) |
 | Low disk space | `shutil.disk_usage` gate vs `min_free_mb` | finalize the current file and fail over to the backup drive if it has room; otherwise refuse to start / stop recording (keeping every recorded file), notify `LOW_SPACE`, return to `IDLE` |
@@ -186,7 +183,7 @@ conditions. On any fault:
 ## Repository layout
 
 ```
-RasPiCam/
+stereorec/                       # /opt/stereorec on the Pi
 ├── stereorec/
 │   ├── __init__.py          # package marker + __version__ + design-priority docstring
 │   ├── __main__.py          # entry point: python -m stereorec
@@ -202,6 +199,7 @@ RasPiCam/
 │   ├── led_manager.py       # NeoPixel status LEDs (state + thermal indicator)
 │   ├── sd_notify.py         # systemd readiness + watchdog pings
 │   ├── logging_setup.py     # rotating logs (USB + RAM fallback)
+│   ├── tool_logs.py         # logging shared by the scripts in tools/
 │   └── util.py              # durable/atomic filesystem primitives
 ├── tools/
 │   ├── correct_aspect.py       # offline anamorphic aspect-ratio correction
@@ -217,11 +215,14 @@ RasPiCam/
 │   ├── stereorec-update-button.service  # optional: runs update_button_watcher.py
 │   ├── stereorec-failure-report@.service  # started on a crash: runs log_failure_report.py
 │   ├── stereorec-health-check.service     # one-shot: runs check_service_health.py
-│   └── stereorec-health-check.timer       # triggers the above every few minutes
+│   ├── stereorec-health-check.timer       # triggers the above every few minutes
+│   └── journald-volatile.conf     # keeps the journal in RAM, see Reducing SD-card wear
+├── tests/                   # run off the Pi, see Testing & fault-injection
 ├── .gitignore
 ├── config.example.json
 ├── requirements.txt
-└── README.md
+├── SupportedResolutions.txt # sensor modes this HAT reports
+└── README_pi4.md
 ```
 
 ---
@@ -260,18 +261,20 @@ details and how to confirm the combiner is active are in
 
 ### 4. Verify the camera with libcamera tools (no Python)
 ```bash
-# List cameras + sensor modes. For the stereo HAT you want ONE camera with a WIDE mode.
+# List cameras + sensor modes. For the stereo HAT you want exactly ONE camera.
 rpicam-hello --list-cameras            # older OS: libcamera-hello --list-cameras
 
 # 5-second preview — confirms frames actually flow:
 rpicam-hello -t 5000
 
 # Record a 5-second test clip and inspect the combined frame:
-rpicam-vid -t 5000 --width 2560 --height 720 -o /tmp/test.h264
+rpicam-vid -t 5000 --width 2028 --height 1520 -o /tmp/test.h264
 ffprobe /tmp/test.h264
 ```
-A correctly combined stereo frame is **much wider** than a single sensor (≈2.6:1 or more).
-If you only see a ~4:3 / 16:9 mode, the combiner isn't active — fix that before continuing.
+Play the clip: every frame should show **both** eyes, side by side and squeezed horizontally. If
+it shows one camera's view, the combiner isn't active — fix that before continuing. The frame
+size doesn't tell you: this HAT packs both eyes into a normal 4:3 mode (see
+[Camera setup](#camera-setup-arducam-camarray--stereo-hat)).
 
 ### 5. Verify with Picamera2 (Python)
 ```bash
@@ -284,11 +287,11 @@ for i, m in enumerate(p.sensor_modes):
 p.close()
 PY
 ```
-Copy the wide combined size into `frame_width`/`frame_height` (or set `sensor_mode_index`)
-in config.json. You can also just run the app — it logs enumeration + `sensor_modes[i]` on
-startup and warns if the frame is too narrow to be a real stereo pair:
+Copy the size you want into `frame_width`/`frame_height` (or set `sensor_mode_index`)
+in config.json. You can also just run the app — it logs enumeration + `sensor_modes[i]` the
+first time it opens the camera:
 ```bash
-python3 -m stereorec        # watch the sensor_modes / aspect-ratio lines, then Ctrl-C
+python3 -m stereorec        # watch the sensor_modes lines, then Ctrl-C
 ```
 
 ### 6. Project virtualenv
@@ -311,7 +314,7 @@ sudo usermod -aG video "$USER"     # then log out/in
 ### 7. (Optional) NeoPixel status LEDs — Raspberry Pi 4
 > **The recorder drives these LEDs itself** (`stereorec/led_manager.py`), as a live status
 > indicator, when `led_enabled: true` in config.json — see
-> [Status LEDs](#status-leds) in the Configuration section. Do the wiring/bring-up bring-up
+> [Status LEDs](#7-optional-neopixel-status-leds--raspberry-pi-4) in the Configuration section. Do the wiring/bring-up bring-up
 > below first, using the standalone `led_test.py` to confirm the wiring independently of the
 > recorder, then move on to **7b** to verify the integrated indicator.
 
@@ -485,7 +488,7 @@ dirty). To end the recording cleanly and halt **before** power is removed, trigg
 shutdown and let it finish.
 
 **No app changes are needed.** A systemd shutdown sends the service `SIGTERM`
-(`KillSignal=SIGTERM`, `TimeoutStopSec=90` in the unit); the app's signal handler runs its
+(`KillSignal=SIGTERM`, `KillMode=mixed`, `TimeoutStopSec=90` in the unit); the app's signal handler runs its
 graceful `_shutdown()`, which finalizes the recording, closes the camera, and flushes logs,
 after which the OS unmounts the USB. `sudo poweroff` already does exactly this — the button
 below just makes it a one-press action in the field.
@@ -713,10 +716,10 @@ and `--list-cameras` will show stock single-sensor modes (for IMX477: `1332x990`
 #    (on a Pi 4 running Bullseye the file is /boot/config.txt):
 #        camera_auto_detect=0
 #        dtoverlay=imx477          # 12MP IMX477 stereo CamArray: the ArduChip presents
-#                                  # BOTH sensors as ONE wide imx477 camera
+#                                  # BOTH sensors as ONE imx477 camera
 #    Then reboot. (A different CamArray sensor needs a different overlay — check the docs.)
 
-# 2) Confirm the COMBINED stream appears (note the much wider mode) and the modes:
+# 2) Confirm that ONE camera appears, and see its modes:
 rpicam-hello --list-cameras        # (or libcamera-hello --list-cameras)
 ```
 
@@ -725,15 +728,13 @@ rpicam-hello --list-cameras        # (or libcamera-hello --list-cameras)
 > [Arducam's docs](https://docs.arducam.com/Raspberry-Pi-Camera/Multi-Camera-CamArray/quick-start/).
 
 How to tell the combiner is active:
-* The advertised mode is **much wider** than a single sensor — two ~4:3 IMX477 images
-  side-by-side give roughly an **8:3 (~2.67:1)** aspect ratio. (Camarray usually
-  *downscales* the combined frame for MIPI bandwidth, so expect a reduced size, not a
-  literal `8112x3040`.)
-* The app's startup log shows that wide size in `sensor_modes[i]`, and **no**
-  `aspect ratio ... does NOT look like a combined side-by-side stereo frame` warning.
+* `--list-cameras` shows exactly **one** camera.
+* A test clip shows **both** eyes in every frame, side by side.
+* The mode sizes don't settle it. This HAT reports the same sizes as a single IMX477 and
+  squeezes both eyes into them (see *No automated aspect-ratio self-check* below).
 
 Then:
-* Set `frame_width`/`frame_height` to that **real advertised combined size**, or pin it
+* Set `frame_width`/`frame_height` to a **real advertised size**, or pin it
   with `sensor_mode_index` (read the indices from the `sensor_modes[i]` log lines).
 * If `--list-cameras` shows **two** cameras instead of one combined stream, this
   single-stream build refuses to start (`expected_camera_count`) — that's the separate
@@ -755,10 +756,10 @@ The IMX477 is a **4:3** sensor, so each eye stays correct only when the combined
 |---|---|---|---|
 | `1920×720` | 960×720 | 4:3 | ✅ correct |
 | `4056×1520` | 2028×1520 | 4:3 | ✅ correct (full readout) |
-| `2560×720` (config default) | 1280×720 | 16:9 | ⚠️ each eye stretched/cropped |
+| `2560×720` | 1280×720 | 16:9 | ⚠️ each eye stretched/cropped |
 
 If the halves look horizontally stretched or vertically squished, the combined aspect isn't
-8:3 — e.g. the default `2560×720` is **32:9**, which gives 16:9 eyes. Whatever you pick **must
+8:3 — e.g. `2560×720` is **32:9**, which gives 16:9 eyes. Whatever you pick **must
 still be an advertised combined mode** (above); a non-advertised size makes libcamera
 scale/crop and distort the split. The ArduChip's real output is authoritative: read
 `sensor_modes[i]` and check `width/2 : height` — ≈4:3 means the eyes are geometric; 16:9 means
@@ -900,7 +901,9 @@ fails to mount is logged once and not retried until it's unplugged.
   * **No waiting on other drives.** The check runs in the background, so any other drive
     mounts and records in the meantime. Look for `flagged with filesystem errors -- checking
     it with e2fsck` in the log.
-  * **Never cut short.** Stopping a repair halfway can leave the filesystem worse off. With
+  * **Never cut short.** Stopping a repair halfway can leave the filesystem worse off. If the
+    service is stopped during a check, it waits up to 15 s, then asks `e2fsck` to stop at a safe
+    point; the drive is checked again next time. With
     only one drive, the LED stays yellow (not recording) until the check finishes. On a video
     drive that's usually well under a minute. During setup, a yellow LED that won't turn red is
     the cue to swap in another drive.
@@ -1151,8 +1154,11 @@ overrides in this order (later wins):
 
 1. **Defaults** baked into the dataclass.
 2. **JSON file** pointed to by `STEREOREC_CONFIG` (see `config.example.json`). Any key that
-   matches a dataclass field is applied; unknown keys are ignored. A malformed/unreadable
-   file is silently ignored — config can never crash startup.
+   matches a dataclass field is applied. A value of the wrong type or out of range is skipped
+   and that field keeps its default; unknown keys are ignored. A file that isn't valid JSON is
+   ignored entirely. Every problem is logged at startup as `Config: ...` in `stereorec.log` —
+   config can never crash startup. To check a file by hand:
+   `python3 -m json.tool /opt/stereorec/config.json`.
 3. **Per-field env vars** (string-typed): `STEREOREC_USB_LABEL`,
    `STEREOREC_BACKUP_USB_LABEL` (empty turns failover off), `STEREOREC_LOG_LEVEL`,
    and the booleans `STEREOREC_AUTOSTART`, `STEREOREC_AUDIO` and `STEREOREC_ANY_USB_DRIVE`
@@ -1174,20 +1180,18 @@ overrides in this order (later wins):
 | `min_free_mb` | `1024` | Refuse to start / stop recording below this free space. |
 | `low_space_warn_mb` | `2048` | Emit `LOW_SPACE` below this free space. |
 | `usb_poll_interval_s` | `2.0` | Hotplug poll interval. |
-| `safe_mode_stop_on_usb_loss` | `true` | Reserved flag documenting the safe-stop-on-USB-loss policy (the orchestrator always safe-stops on USB loss). |
 
 **Camera / encoder**
 | Field | Default | Purpose |
 |---|---|---|
-| `frame_width` / `frame_height` | `2560` / `720` | Combined capture size. Should match a real advertised sensor mode (on this HAT, typically one of the anamorphic 4:3 modes — see *Camera setup*). |
-| `framerate` | `30` | Capture FrameRate control. |
+| `frame_width` / `frame_height` | `2028` / `1520` | Combined capture size. Should match a real advertised sensor mode (on this HAT, typically one of the anamorphic 4:3 modes — see *Camera setup*). |
+| `framerate` | `30` | **No effect yet:** it isn't passed to the camera, so recording is always 30 fps. |
 | `bitrate` | `12000000` | H.264 target bitrate (bits/sec). |
 | `keyframe_interval_frames` | `30` | Encoder `iperiod`; one IDR/sec keeps the stream seekable. |
-| `prefer_hardware_encoder` | `true` | Informational — Picamera2's `H264Encoder` already uses the Pi 4's V4L2 hardware path; there's no separate software-encoder class this switches to. |
 | `camera_num` | `0` | libcamera camera index to open. |
 | `expected_camera_count` | `1` | Refuse to start unless libcamera reports exactly this many cameras. |
 | `tuning_file` | `null` | Optional Arducam libcamera tuning JSON (abs path or resolvable name). |
-| `sensor_mode_index` | `null` | Pin an exact entry from `picam2.sensor_modes`; `null` = use requested size. |
+| `sensor_mode_index` | `null` | Record at the size of this entry in `picam2.sensor_modes` (its bit depth isn't applied yet); `null` = use `frame_width`/`frame_height`. |
 
 **Video output**
 | Field | Default | Purpose |
@@ -1209,9 +1213,9 @@ overrides in this order (later wins):
 **Health / recovery**
 | Field | Default | Purpose |
 |---|---|---|
-| `frame_stall_threshold_s` | `4.0` | No frame for this long → `CAMERA_STALL`. |
+| `frame_stall_threshold_s` | `4.0` | No frame for this long → camera stall. |
 | `frame_monitor_interval_s` | `1.0` | Frame-health monitor poll interval. |
-| `max_camera_restart_attempts` | `5` | Consecutive recovery attempts before `ERROR`. |
+| `max_camera_restart_attempts` | `5` | Failures in a row (failed starts, stalls, recording faults) before `ERROR`. The count resets once recording has run for 60 s. |
 | `recovery_retry_interval_s` | `3.0` | Minimum spacing between recovery attempts. |
 
 **Thermal** (see [Thermal protection](#thermal-protection))
@@ -1246,7 +1250,7 @@ overrides in this order (later wins):
 | `disable_fallback_log` | `false` | Skip the fallback handler entirely (console/journald + USB only). |
 | `detach_fallback_when_usb_present` | `true` | Detach the RAM fallback handler once the USB log attaches; reattach on removal. |
 | `session_dirname_format` | `"%Y%m%d_%H%M%S"` | `strftime` for `session_id`. |
-| `auto_start` | `true` | Begin recording on boot without a separate `START` event. |
+| `auto_start` | `true` | Begin recording as soon as the service starts and a drive is ready. |
 
 ---
 
@@ -1263,17 +1267,18 @@ python3 -m unittest discover -s tests     # recovery logic, against fake hardwar
 
 ### 1. USB removal / reinsertion
 * **Physical:** while `RECORDING`, pull the thumb drive.
-  Expect within `usb_poll_interval_s`: log `USB removed`, the recorder safe-stops,
-  `USB_NOT_FOUND`, state → `RECOVERING`. Reinsert → state resumes `RECORDING` into a **new**
+  Expect within a few seconds: log `USB drive ... removed or not writable`, the recorder
+  safe-stops, state → `RECOVERING`. Reinsert → state resumes `RECORDING` into a **new**
   video file. Verify the file written before removal is intact and plays up to the removal
   point, and that `state.json`'s `video_files` lists both.
-* **Simulated (no hardware):** point at a fake mount and toggle it:
+* **Simulated (no drive):** use a RAM disk and toggle it. It has to be a real mount; a plain
+  folder is ignored on purpose, so recordings can't land on the SD card by mistake.
   ```bash
-  sudo mkdir -p /mnt/STEREOREC && sudo chown pi:pi /mnt/STEREOREC
-  STEREOREC_CONFIG=./config.json python3 -m stereorec   # set mount_roots to ["/mnt"]
-  # In another shell, "remove" by making it unwritable, "reinsert" by restoring:
-  chmod a-w /mnt/STEREOREC      # detected as removed (write-probe fails)
-  chmod u+w /mnt/STEREOREC      # detected as reinserted
+  sudo mkdir -p /mnt/STEREOREC && sudo mount -t tmpfs -o size=1500M tmpfs /mnt/STEREOREC
+  sudo STEREOREC_CONFIG=./config.json venv/bin/python -m stereorec   # service stopped first
+  # In another shell:
+  sudo mount -o remount,ro /mnt/STEREOREC   # detected as removed (write-probe fails)
+  sudo mount -o remount,rw /mnt/STEREOREC   # detected as reinserted
   ```
 
 ### 2. Camera stall / failure
@@ -1284,11 +1289,11 @@ python3 -m unittest discover -s tests     # recovery logic, against fake hardwar
   # Disable the camera at runtime to force stall detection:
   sudo modprobe -r <camera_module>     # or physically disconnect the CSI cable
   ```
-  Expect: `CAMERA_STALL` logged after `frame_stall_threshold_s`, state →
+  Expect: `Camera stall detected` logged after `frame_stall_threshold_s`, state →
   `RECOVERING`, pipeline restart attempts. Re-enable → recording resumes.
 * **Encoder failure:** set an absurd resolution/bitrate the encoder rejects, or revoke
-  write perms on the session dir mid-recording; the recorder logs the fault, raises
-  `CAMERA_ERROR`, and the orchestrator retries.
+  write perms on the session dir mid-recording; the recorder logs
+  `Failed to start recording` or `Recording fault (...)`, and the orchestrator retries.
 
 ### 3. Process crash / power-loss recovery
 * **Crash:** kill the process hard while recording:
@@ -1352,6 +1357,19 @@ python3 -m unittest discover -s tests     # recovery logic, against fake hardwar
   doesn't start an overlapping run (`systemctl status stereorec-update.service` shows only one
   active invocation).
 
+### 7. Dropped frames
+Count the frames in a recording and divide by its duration. The result should be very close to 30:
+```bash
+ffprobe -v error -select_streams v:0 -count_packets \
+  -show_entries stream=nb_read_packets:format=duration -of default=nw=1 video.ts
+```
+If it's clearly lower, find out whether the USB drive is the limit: record for a minute to a RAM
+disk (the *Simulated* setup in test 1, with `"use_any_usb_drive": false` and no labelled drive
+plugged in) and compare.
+* **Fine in RAM, drops on the drive:** the drive can't keep up. Use a faster one or lower `bitrate`.
+* **Drops in both:** the camera or encoder is the limit. Use a smaller frame size, and check
+  `vcgencmd measure_clock h264` and `htop` while it records.
+
 ### Verifying the recording
 ```bash
 ffprobe /media/pi/STEREOREC/<session>/video.ts     # container/stream info + duration
@@ -1409,7 +1427,7 @@ even that.
 > **Status: design discussion — nothing changed in code.** These are directions to
 > investigate **if you are seeing missing chunks of footage or corrupted video**, especially
 > at regular intervals. They revisit the recording model; read alongside
-> [Continuous recording](#continuous-recording-one-file-per-session).
+> [Continuous recording](#continuous-recording-one-or-more-files-per-session).
 
 ### Segmented recording as a reliability upgrade
 The current build records **one continuous file per session**. An alternative is to split
@@ -1470,7 +1488,7 @@ footage. Worth deciding explicitly rather than adopting by default.
 * Compare the recorded duration against wall-clock: **evenly spaced** dropouts point to
   boundary gaps (only relevant if you have adopted segmenting); **large holes** point to
   fault-driven restarts.
-* `grep` the logs for `CAMERA_STALL`, `Failed to publish`, and `produced no/invalid data` to
+* `grep` the logs for `Camera stall detected` and `Recording fault` to
   see which failure mode is actually firing.
 * `ffprobe` the file (or individual chunks) around a bad spot: corruption *inside* the stream
   implicates the encoder / CPU load; corruption only *at joins* implicates a boundary path.

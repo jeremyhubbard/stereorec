@@ -31,12 +31,10 @@ class Recorder:
         self,
         camera_manager: CameraManager,
         config: Config,
-        on_saved: Optional[Callable[[], None]] = None,
         on_fault: Optional[Callable[[str], None]] = None,
     ):
         self.camera_manager = camera_manager
         self.config = config
-        self._on_saved = on_saved
         self._on_fault = on_fault
         self._current_path: Optional[str] = None
         self._recording = False
@@ -70,8 +68,7 @@ class Recorder:
             encoder = H264Encoder(
                 bitrate=self.config.bitrate, iperiod=self.config.keyframe_interval_frames
             )
-            if self.config.prefer_hardware_encoder:
-                logger.info("Recording via Picamera2 H264Encoder (V4L2 hardware path on Pi 4)")
+            logger.info("Recording via Picamera2 H264Encoder (V4L2 hardware path on Pi 4)")
 
             if self.config.video_container == "mp4":
                 # Fragmented MP4 keeps a crashed recording mostly playable, similar
@@ -172,8 +169,6 @@ class Recorder:
             if stop.is_set():
                 return
             state_manager.touch()
-            if self._on_saved:
-                self._on_saved()
 
     def _handle_ffmpeg_exit(
         self, stop: threading.Event, path: str, output, returncode: int

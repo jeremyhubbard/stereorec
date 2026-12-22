@@ -12,6 +12,7 @@ from stereorec.config import Config
 def main() -> int:
     config = Config.load()
     logging_setup.init_logging(config)
+    config.log_problems()
     sd_notify.ready()
     app = RecorderApp(config)
     return app.run()

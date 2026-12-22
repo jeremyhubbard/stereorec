@@ -33,9 +33,7 @@ import hashlib
 import io
 import json
 import logging
-import logging.handlers
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -49,7 +47,7 @@ sys.path.insert(0, REPO_DIR)
 
 from stereorec.config import Config  # noqa: E402
 from stereorec.led_manager import LedManager  # noqa: E402
-from stereorec.usb_manager import resolve_mount  # noqa: E402
+from stereorec.tool_logs import copy_to_usb, setup_logging  # noqa: E402
 from stereorec.util import atomic_write_bytes, ensure_dir  # noqa: E402
 
 logger = logging.getLogger("check_for_update")
@@ -115,45 +113,8 @@ def _handle_termination(signum, frame) -> None:
     sys.exit(1)
 
 
-def setup_logging(config: Config) -> None:
-    root = logging.getLogger()
-    root.setLevel(getattr(logging, config.log_level.upper(), logging.INFO))
-    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-
-    console = logging.StreamHandler()
-    console.setFormatter(fmt)
-    root.addHandler(console)
-
-    try:
-        ensure_dir(config.fallback_log_dir)
-        path = os.path.join(config.fallback_log_dir, LOG_FILENAME)
-        handler = logging.handlers.RotatingFileHandler(
-            path, maxBytes=config.log_max_bytes, backupCount=config.log_backup_count
-        )
-        handler.setFormatter(fmt)
-        root.addHandler(handler)
-    except OSError as exc:
-        logger.warning("Could not attach RAM log handler: %s", exc)
-
-
 def flush_log_to_usb(config: Config, wait_s: float = 0) -> None:
-    """Copy this log to the USB drive, waiting up to wait_s for one to be mounted."""
-    deadline = time.monotonic() + wait_s
-    mount = resolve_mount(config)
-    while not mount and time.monotonic() < deadline:
-        time.sleep(1)
-        mount = resolve_mount(config)
-    if not mount:
-        return
-    src = os.path.join(config.fallback_log_dir, LOG_FILENAME)
-    if not os.path.isfile(src):
-        return
-    dest_dir = os.path.join(mount, "STEREOREC", UPDATE_LOG_SUBDIR)
-    try:
-        ensure_dir(dest_dir)
-        shutil.copyfile(src, os.path.join(dest_dir, LOG_FILENAME))
-    except OSError as exc:
-        logger.warning("Could not copy update log to USB: %s", exc)
+    copy_to_usb(config, LOG_FILENAME, UPDATE_LOG_SUBDIR, wait_s)
 
 
 def run_git(args, timeout: float):
@@ -588,7 +549,7 @@ def stop_and_update(local: str, remote: str, units: Dict[str, bytes]) -> bool:
 def main() -> int:
     global _state
     config = Config.load()
-    setup_logging(config)
+    setup_logging(config, LOG_FILENAME)
     _state = _RunState(config)
     signal.signal(signal.SIGTERM, _handle_termination)
     signal.signal(signal.SIGINT, _handle_termination)

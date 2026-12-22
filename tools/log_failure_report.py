@@ -23,7 +23,6 @@ import datetime
 import glob
 import logging
 import os
-import shutil
 import subprocess
 import sys
 from typing import Optional
@@ -32,7 +31,7 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_DIR)
 
 from stereorec.config import Config  # noqa: E402
-from stereorec.usb_manager import resolve_mount  # noqa: E402
+from stereorec.tool_logs import copy_to_usb  # noqa: E402
 from stereorec.util import (  # noqa: E402
     ensure_dir,
     free_space_mb,
@@ -165,18 +164,6 @@ def _prune_reports(directory: str) -> None:
             logger.warning("Could not remove old report %s: %s", old, exc)
 
 
-def flush_to_usb(config: Config, src_path: str) -> None:
-    mount = resolve_mount(config)
-    if not mount:
-        return
-    dest_dir = os.path.join(mount, "STEREOREC", REPORT_SUBDIR)
-    try:
-        ensure_dir(dest_dir)
-        shutil.copyfile(src_path, os.path.join(dest_dir, os.path.basename(src_path)))
-    except OSError as exc:
-        logger.warning("Could not copy failure report to USB: %s", exc)
-
-
 def main() -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -194,7 +181,7 @@ def main() -> int:
     logger.info("Failure report for %s:\n%s", unit, report)
 
     path = write_report(config, unit, report)
-    flush_to_usb(config, path)
+    copy_to_usb(config, os.path.basename(path), REPORT_SUBDIR)
     return 0
 
 

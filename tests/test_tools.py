@@ -9,9 +9,10 @@ import unittest
 from unittest import mock
 
 from tests import fakes  # noqa: F401  (must come before stereorec imports)
-from stereorec import util
+from stereorec import tool_logs, util
 from stereorec.config import Config
 from tools import check_for_update as updater
+from tools import correct_aspect
 from tools import log_failure_report as failure_report
 
 
@@ -274,10 +275,17 @@ class UpdateLogTest(unittest.TestCase):
             with open(os.path.join(ram, updater.LOG_FILENAME), "w") as fh:
                 fh.write("log")
             with mock.patch.object(
-                updater, "resolve_mount", side_effect=[None, None, usb]
-            ), mock.patch.object(updater.time, "sleep"):
+                tool_logs, "resolve_mount", side_effect=[None, None, usb]
+            ), mock.patch.object(tool_logs.time, "sleep"):
                 updater.flush_log_to_usb(Config(fallback_log_dir=ram), wait_s=30)
             self.assertTrue(glob.glob(os.path.join(usb, "STEREOREC", "update_logs", "*.log")))
+
+
+class CorrectAspectTest(unittest.TestCase):
+    def test_width_is_even_and_matches_the_validated_size(self):
+        self.assertEqual(correct_aspect.corrected_width(2028, correct_aspect.DEFAULT_SQUEEZE), 5404)
+        for width in range(1000, 1100):
+            self.assertEqual(correct_aspect.corrected_width(width, 2.665) % 2, 0)
 
 
 class FailureReportTest(unittest.TestCase):

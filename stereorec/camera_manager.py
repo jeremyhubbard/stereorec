@@ -43,9 +43,10 @@ class CameraManager:
     def __init__(self, config: Config):
         self.config = config
         self.picam2 = None
-        self.frame_size: Optional[tuple] = None
+        # Read on the first open only: Picamera2 reconfigures the camera once per
+        # mode to build this list, which would slow down every recovery.
+        self._sensor_modes: Optional[list] = None
         self._frame_lock = threading.Lock()
-        self._frame_count = 0
         self._last_frame_time = 0.0
         self._stall_callback: Optional[Callable[[], None]] = None
         self._health_stop = threading.Event()
@@ -99,11 +100,13 @@ class CameraManager:
             logger.info("Constructing Picamera2 instance...")
             self.picam2 = Picamera2(camera_num=self.config.camera_num, tuning=tuning)
 
-            for i, mode in enumerate(self.picam2.sensor_modes):
-                logger.info("sensor_modes[%d]: %s", i, mode)
+            if self._sensor_modes is None:
+                self._sensor_modes = list(self.picam2.sensor_modes)
+                for i, mode in enumerate(self._sensor_modes):
+                    logger.info("sensor_modes[%d]: %s", i, mode)
 
             if self.config.sensor_mode_index is not None:
-                mode = self.picam2.sensor_modes[self.config.sensor_mode_index]
+                mode = self._sensor_modes[self.config.sensor_mode_index]
                 size = mode["size"]
                 video_config = self.picam2.create_video_configuration(
                     main={"size": size}, raw={"size": size}
@@ -114,12 +117,12 @@ class CameraManager:
 
             logger.info("Configuring camera...")
             self.picam2.configure(video_config)
-            self.frame_size = video_config["main"]["size"]
-            logger.info("Configured capture size: %s (recorded as-is, raw)", self.frame_size)
+            logger.info(
+                "Configured capture size: %s (recorded as-is, raw)", video_config["main"]["size"]
+            )
 
             self.picam2.pre_callback = self._pre_callback
             self._last_frame_time = time.monotonic()
-            self._frame_count = 0
             self._stopping.clear()
             logger.info("Starting camera capture...")
             self.picam2.start()
@@ -139,7 +142,6 @@ class CameraManager:
 
     def _pre_callback(self, request) -> None:
         with self._frame_lock:
-            self._frame_count += 1
             self._last_frame_time = time.monotonic()
 
     def _health_loop(self) -> None:

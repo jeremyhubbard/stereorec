@@ -28,6 +28,7 @@ from stereorec.states import State, transition_allowed
 from stereorec.thermal_manager import ZONE_DANGER, ZONE_NORMAL, ThermalManager
 from stereorec.usb_manager import UsbManager
 from stereorec.util import (
+    SESSION_ROOT_NAME,
     ensure_dir,
     free_space_mb,
     read_cpu_temp_c,
@@ -39,8 +40,10 @@ from stereorec.util import (
 
 logger = logging.getLogger(__name__)
 
-SESSION_ROOT_NAME = "STEREOREC"
 JOURNAL_TAIL_SECONDS = 10
+# Recording must run this long before earlier failures are forgotten. Otherwise
+# a camera that starts fine but stalls every few seconds would never reach ERROR.
+HEALTHY_RECORDING_S = 60.0
 
 
 class RecorderApp:
@@ -70,7 +73,9 @@ class RecorderApp:
 
         self._low_space_warned = False
         self._no_room_warned = False
+        # Failed starts, plus recordings that broke, since recording last ran well.
         self._restart_attempts = 0
+        self._recording_since = 0.0
         self._last_recovery_attempt = 0.0
         self._last_tick_failed = False
 
@@ -130,15 +135,9 @@ class RecorderApp:
     # -- the tick --------------------------------------------------------
 
     def _tick(self) -> None:
-        self._drain_commands()
         self._handle_faults()
         self._drive_state()
         self._pet_watchdog()
-
-    def _drain_commands(self) -> None:
-        # No command queue is wired up in this build -- intent is driven
-        # entirely by auto_start. Kept as a distinct step for future use.
-        pass
 
     def _handle_faults(self) -> None:
         with self._pending_lock:
@@ -172,9 +171,16 @@ class RecorderApp:
             self._log_kernel_log_tail()
             self._schedule_followup_journal_capture()
 
+        next_state = State.RECOVERING
+        if not thermal_danger:  # running hot isn't a failure
+            if self.recorder.is_recording:  # a failed start was already counted
+                self._count_failure()
+            next_state = self._recovery_state()
         self._recovery_step_done()
+        # The stop can take many seconds; don't show the recording color meanwhile.
+        self.led_manager.set_state(next_state)
         self._ensure_stopped()
-        self._set_state(State.RECOVERING)
+        self._set_state(next_state)
 
     def _log_kernel_log_tail(self) -> None:
         """Best-effort dmesg tail, logged alongside a stall/fault.
@@ -282,10 +288,13 @@ class RecorderApp:
     # -- pipeline control --------------------------------------------------
 
     def _ensure_recording(self) -> None:
+        now = time.monotonic()
         if self._state == State.RECORDING and self.recorder.is_recording:
+            if self._restart_attempts and now - self._recording_since >= HEALTHY_RECORDING_S:
+                logger.info("Recording has been stable for %.0fs", now - self._recording_since)
+                self._restart_attempts = 0
             return
 
-        now = time.monotonic()
         if now - self._last_recovery_attempt < self.config.recovery_retry_interval_s:
             return
         self._last_recovery_attempt = now
@@ -298,7 +307,7 @@ class RecorderApp:
                 return
 
         if self.recorder.start(self.session_dir, self.state_manager):
-            self._restart_attempts = 0
+            self._recording_since = time.monotonic()
             if self._primary_drive is None:
                 self._primary_drive = self._active_label
             elif self._active_label != self._primary_drive:
@@ -312,13 +321,19 @@ class RecorderApp:
             self._register_restart_failure()
 
     def _register_restart_failure(self) -> None:
+        self._count_failure()
+        self._set_state(self._recovery_state())
+
+    def _count_failure(self) -> None:
         self._restart_attempts += 1
-        if self._restart_attempts >= self.config.max_camera_restart_attempts:
+        if self._restart_attempts == self.config.max_camera_restart_attempts:
             logger.error("Max restart attempts reached -- entering ERROR (still self-healing)")
-            self._set_state(State.ERROR)
-            self._restart_attempts = 0
-        else:
-            self._set_state(State.RECOVERING)
+
+    def _recovery_state(self) -> State:
+        """RECOVERING at first, then ERROR until recording has run well again."""
+        if self._restart_attempts >= self.config.max_camera_restart_attempts:
+            return State.ERROR
+        return State.RECOVERING
 
     def _ensure_stopped(self) -> None:
         if not self.recorder.is_recording and self.camera_manager.picam2 is None:

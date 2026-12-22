@@ -1,7 +1,11 @@
 """The orchestrator's recovery and failover, plus camera and drive lookup."""
 
 import logging
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -133,6 +137,61 @@ class RecoveryTest(unittest.TestCase):
         self.assertFalse(self.recorder.is_recording)
         self.assertEqual(self.app._state, State.IDLE)
 
+    # -- when to show ERROR
+
+    def ticks(self, count):
+        states = []
+        for _ in range(count):
+            self.app._tick()
+            states.append(self.app._state)
+        return states
+
+    def test_dead_camera_shows_error_steadily_until_it_works(self):
+        self.camera.works = False
+        self.assertEqual(self.ticks(12), [State.RECOVERING] * 4 + [State.ERROR] * 8)
+        self.camera.works = True
+        self.assertEqual(self.ticks(1), [State.RECORDING])
+
+    def test_repeated_stalls_show_error_between_attempts(self):
+        self.app.led_manager = mock.Mock()
+        self.app._tick()
+        shown = []
+        for _ in range(6):
+            self.app.led_manager.reset_mock()
+            self.app._on_stall()
+            self.app._tick()
+            shown.append(self.app.led_manager.set_state.call_args_list[0][0][0])
+            self.assertTrue(self.recorder.is_recording)  # still retries every time
+        self.assertEqual(shown, [State.RECOVERING] * 4 + [State.ERROR] * 2)
+
+    def test_stable_recording_clears_earlier_failures(self):
+        self.app._tick()
+        for _ in range(4):
+            self.app._on_stall()
+            self.app._tick()
+        self.app._recording_since -= app_module.HEALTHY_RECORDING_S
+        self.app._tick()
+        self.assertEqual(self.app._restart_attempts, 0)
+
+    def test_missing_drive_is_not_an_error(self):
+        self.mounts.clear()
+        self.assertEqual(set(self.ticks(10)), {State.RECOVERING})
+
+    def test_failed_start_counts_once(self):
+        def fail(session_dir, state_manager):
+            self.app._on_fault("start_failed")
+            return False
+
+        self.recorder.start = fail
+        self.assertEqual(self.ticks(5), [State.RECOVERING] * 4 + [State.ERROR])
+
+    def test_thermal_stop_is_not_a_failure(self):
+        self.app._tick()
+        self.app.thermal_manager._danger_pending = True
+        self.app._thermal_zone = app_module.ZONE_DANGER
+        self.assertEqual(self.ticks(1), [State.RECOVERING])
+        self.assertEqual(self.app._restart_attempts, 0)
+
     def test_watchdog_is_pinged_between_recovery_steps(self):
         self.app._tick()
         self.pings.reset_mock()
@@ -161,6 +220,79 @@ class CameraOpenTest(unittest.TestCase):
             self.assertFalse(manager.open())
         picam2.close.assert_called_once()
         self.assertIsNone(manager.picam2)
+
+    def test_sensor_modes_are_read_on_the_first_open_only(self):
+        modes = [{"size": (1332, 990)}, {"size": (2028, 1520)}]
+        reads = mock.PropertyMock(return_value=modes)
+
+        class FakePicamera2(mock.MagicMock):
+            sensor_modes = reads
+
+        cls = mock.Mock(side_effect=lambda **kwargs: FakePicamera2())
+        cls.global_camera_info.return_value = [{}]
+        manager = camera_manager.CameraManager(Config(sensor_mode_index=1))
+        with mock.patch.object(camera_manager, "Picamera2", cls), mock.patch.object(
+            camera_manager, "PICAMERA2_AVAILABLE", True
+        ):
+            for _ in range(3):
+                self.assertTrue(manager.open())
+                requested = manager.picam2.create_video_configuration.call_args[1]["main"]
+                self.assertEqual(requested, {"size": (2028, 1520)})
+                manager.close()
+        self.assertEqual(reads.call_count, 1)
+
+
+class FsckShutdownTest(unittest.TestCase):
+    """Uses real child processes in place of e2fsck."""
+
+    DRIVE = usb_manager.UsbDrive("/dev/sda1", "sda", "2-1", "ext4", "", "uuid", 1)
+
+    def setUp(self):
+        self.manager = usb_manager.UsbManager(Config())
+        self.manager._thread = mock.Mock()
+        self.result = []
+
+    def start_fsck(self, code):
+        real_popen = subprocess.Popen
+
+        def popen(cmd, **kwargs):
+            self.proc = real_popen([sys.executable, "-c", code], **kwargs)
+            return self.proc
+
+        with mock.patch.object(usb_manager.subprocess, "Popen", popen):
+            thread = threading.Thread(
+                target=lambda: self.result.append(self.manager._fsck(self.DRIVE))
+            )
+            thread.start()
+            while not self.manager._fsck_procs and thread.is_alive():
+                time.sleep(0.01)
+        self.addCleanup(thread.join, 5)
+        return thread
+
+    def test_stop_waits_for_a_check_that_is_about_to_finish(self):
+        thread = self.start_fsck("import time; time.sleep(0.5)")
+        self.manager.stop()
+        self.assertEqual(self.proc.poll(), 0)
+        thread.join(5)
+        self.assertEqual(self.result, [True])
+
+    def test_stop_ends_a_long_check(self):
+        thread = self.start_fsck("import time; time.sleep(60)")
+        with mock.patch.object(usb_manager, "_FSCK_FINISH_S", 0.2):
+            self.manager.stop()
+        self.assertIsNotNone(self.proc.poll())
+        thread.join(5)
+        self.assertFalse(self.manager._fsck_procs)
+
+    def test_cancelled_check_does_not_mount_the_drive(self):
+        self.start_fsck("raise SystemExit(32 | 1)").join(5)
+        self.assertEqual(self.result, [False])
+
+    def test_no_check_starts_during_shutdown(self):
+        self.manager._stop.set()
+        with mock.patch.object(usb_manager.subprocess, "Popen") as popen:
+            self.assertFalse(self.manager._fsck(self.DRIVE))
+        popen.assert_not_called()
 
 
 class LabelLookupTest(unittest.TestCase):
