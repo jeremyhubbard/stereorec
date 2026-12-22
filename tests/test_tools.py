@@ -1,10 +1,15 @@
 """The updater always restarts the recorder, and crash reports say why."""
 
+import contextlib
 import glob
+import io
+import json
 import logging
 import os
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -12,8 +17,9 @@ from tests import fakes  # noqa: F401  (must come before stereorec imports)
 from stereorec import tool_logs, util
 from stereorec.config import Config
 from tools import check_for_update as updater
-from tools import correct_aspect
+from tools import correct_aspect, hardware_test
 from tools import log_failure_report as failure_report
+from tools import test_frame_size as frame_size
 
 
 def setUpModule():
@@ -286,6 +292,148 @@ class CorrectAspectTest(unittest.TestCase):
         self.assertEqual(correct_aspect.corrected_width(2028, correct_aspect.DEFAULT_SQUEEZE), 5404)
         for width in range(1000, 1100):
             self.assertEqual(correct_aspect.corrected_width(width, 2.665) % 2, 0)
+
+
+class FrameSizeTest(unittest.TestCase):
+    GOOD = {
+        "encoded_size": [1920, 1440],
+        "sensor_size": [2028, 1520],
+        "crop": [0, 0, 4056, 3040],
+        "full_crop": [0, 0, 4056, 3040],
+        "fps": 29.97,
+    }
+
+    def problems(self, name="full_view", **changes):
+        candidate = next(c for c in frame_size.CANDIDATES if c.name == name)
+        return frame_size.problems(candidate, {**self.GOOD, **changes})
+
+    def test_good_size_has_no_problems(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_each_problem_is_reported(self):
+        for changes, text in (
+            ({"encoded_size": [1908, 1440]}, "cut off"),
+            ({"sensor_size": [1332, 990]}, "mode"),
+            ({"crop": [100, 0, 3800, 3040]}, "only 3800x3040"),
+            ({"fps": 22.0}, "22.0 fps"),
+            ({"error": "RuntimeError: no memory"}, "no memory"),
+        ):
+            found = self.problems(**changes)
+            self.assertEqual(len(found), 1, found)
+            self.assertIn(text, found[0])
+
+    def test_only_the_current_size_exceeds_the_encoder(self):
+        too_big = [c.name for c in frame_size.CANDIDATES if max(c.size) > 1920]
+        self.assertEqual(too_big, ["current"])
+
+    def test_best_is_the_widest_view_then_the_most_detail(self):
+        results = {
+            "current": {**self.GOOD, "encoded_size": [1920, 1080], "sensor_size": [2028, 1080]},
+            "same_view": {
+                **self.GOOD,
+                "encoded_size": [1920, 1080],
+                "sensor_size": [2028, 1080],
+                "crop": [0, 440, 4056, 2160],
+                "full_crop": [0, 440, 4056, 2160],
+            },
+            "full_view": self.GOOD,
+            "full_view_max": {**self.GOOD, "encoded_size": [1920, 1520]},
+        }
+        self.assertEqual(frame_size.best(results).name, "full_view_max")
+        results["full_view_max"]["fps"] = 24.0
+        self.assertEqual(frame_size.best(results).name, "full_view")
+        results["full_view"] = {"error": "no memory"}
+        self.assertEqual(frame_size.best(results).name, "same_view")
+        self.assertIsNone(frame_size.best({"current": results["current"]}))
+
+    def run_tool(self, out, picam2):
+        cls = mock.Mock(return_value=picam2)
+        picam2.camera_controls = {"ScalerCrop": ((0, 0, 64, 64), (0, 0, 4056, 3040), None)}
+        picam2.capture_request().get_metadata.return_value = {"ScalerCrop": (0, 0, 4056, 3040)}
+        picam2.camera_configuration.return_value = {"raw": {"size": (2028, 1520)}}
+        probed = {"encoded_size": [1920, 1440], "fps": 30.0, "longest_gap_s": 0.04}
+        writer = mock.Mock(error=None, received=1, max_pending=0)
+        writer.seconds.return_value = 0.0
+        with mock.patch.object(sys.modules["picamera2"], "Picamera2", cls), mock.patch.multiple(
+            frame_size,
+            recorder_is_running=lambda: False,
+            cpu_times=lambda: (1, 2),
+            probe=lambda path: dict(probed),
+            similarity=lambda *args: 0.98,
+            DriveWriter=lambda path, pool: writer,
+            SETTLE_S=0,
+        ), mock.patch.object(frame_size.os, "sync", create=True), mock.patch.object(
+            sys, "argv", ["x", "--seconds", "0.01", "--out", out]
+        ), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(frame_size.main(), 0)
+        with open(os.path.join(out, "frame_sizes.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_one_rejected_size_does_not_stop_the_others(self):
+        with tempfile.TemporaryDirectory() as out:
+            picam2 = mock.MagicMock()
+            picam2.configure.side_effect = [RuntimeError("no memory"), None, None, None]
+            results = self.run_tool(out, picam2)
+        self.assertIn("no memory", results["current"]["error"])
+        self.assertEqual(len([r for r in results.values() if "error" not in r]), 3)
+        self.assertEqual(picam2.close.call_count, 4)
+        self.assertEqual(picam2.set_controls.call_args[0][0], {"ScalerCrop": (0, 0, 4056, 3040)})
+
+
+class HardwareTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def test_drive_test_measures_and_cleans_up(self):
+        result = hardware_test.test_drive(self.dir, bytes_per_s=2e6, seconds=0.3, burst_mb=1)
+        self.assertGreater(result["top_speed_mb_per_s"], 0)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_drive_pause_is_reported(self):
+        real = time.monotonic
+        jumps = iter([0.0] * 12 + [3.0] * 10_000)  # the clock leaps during a write
+        with mock.patch.object(hardware_test.time, "monotonic", lambda: real() + next(jumps)):
+            result = hardware_test.test_drive(self.dir, 2e6, 0.3, burst_mb=0)
+        self.assertGreaterEqual(result["most_behind_s"], 2.5)
+
+    def test_session_check_finds_a_lost_ending_and_logged_problems(self):
+        session = os.path.join(self.dir, "STEREOREC", "s")
+        os.makedirs(os.path.join(session, "logs"))
+        state = {"state": "SHUTDOWN", "recording_active": False, "video_files": ["video.ts"]}
+        with open(os.path.join(session, "state.json"), "w") as fh:
+            json.dump(state, fh)
+        with open(os.path.join(session, "logs", "stereorec.log"), "w") as fh:
+            fh.write(
+                "2026-12-21 23:00:00,100 INFO [MainThread] x: Recording started: /m/video.ts\n"
+                "2026-12-21 23:00:09,100 WARNING [recorder] x: The drive isn't keeping up\n"
+            )
+        self.assertEqual(hardware_test.newest_session({"A": self.dir}, 0), session)
+        stopped = time.mktime((2026, 12, 21, 23, 1, 0, 0, 0, -1))
+        with mock.patch.object(frame_size, "probe", return_value={"duration_s": 50.0}):
+            result = hardware_test.check_session(session, stopped)
+        self.assertEqual(result["missing_at_the_end_s"], 10.0)
+        self.assertEqual(len(result["problems_logged"]), 1)
+
+    def test_recorder_is_always_started_again(self):
+        for outcome in (KeyboardInterrupt(), SystemExit(1), RuntimeError("bug")):
+            calls = []
+            usb = mock.Mock()
+            usb.stop.side_effect = RuntimeError("stuck")
+            with mock.patch.multiple(
+                hardware_test,
+                systemctl=lambda *args, calls=calls: calls.append(args) or True,
+                UsbManager=lambda config, usb=usb: usb,
+                run_steps=mock.Mock(side_effect=outcome),
+            ), mock.patch.object(hardware_test.os, "geteuid", lambda: 0, create=True), mock.patch.object(
+                hardware_test.signal, "SIGHUP", 1, create=True
+            ), mock.patch.object(hardware_test.signal, "signal"), mock.patch.object(
+                sys, "argv", ["x"]
+            ), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises((RuntimeError, SystemExit)):
+                    hardware_test.main()
+            self.assertIn(("start", "stereorec"), calls[-2:])
 
 
 class FailureReportTest(unittest.TestCase):

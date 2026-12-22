@@ -14,13 +14,51 @@ import glob
 import logging
 import logging.handlers
 import os
+import queue
 import shutil
+import threading
 from typing import Optional
 
 from stereorec.config import Config
 from stereorec.util import ensure_dir
 
 logger = logging.getLogger(__name__)
+
+_MAX_QUEUED_RECORDS = 10_000
+_CLOSE_WAIT_S = 5.0
+
+
+class BackgroundHandler(logging.handlers.QueueHandler):
+    """Passes records to ``target`` from a thread of its own.
+
+    Whoever logs would otherwise wait for the drive: the frame monitor, for one,
+    couldn't report a stall until a stuck drive had taken its log line.
+    """
+
+    def __init__(self, target: logging.Handler):
+        super().__init__(queue.SimpleQueue())
+        self._target = target
+        self._thread = threading.Thread(target=self._run, name="usb-log", daemon=True)
+        self._thread.start()
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        if self.queue.qsize() < _MAX_QUEUED_RECORDS:  # else drop it; the journal has it
+            self.queue.put(record)
+
+    def _run(self) -> None:
+        while True:
+            record = self.queue.get()
+            if record is None:
+                break
+            self._target.handle(record)
+        self._target.close()
+
+    def close(self) -> None:
+        if self._thread.is_alive():
+            self.queue.put(None)
+            self._thread.join(_CLOSE_WAIT_S)
+        super().close()
+
 
 _fallback_handler: Optional[logging.Handler] = None
 _usb_handler: Optional[logging.Handler] = None
@@ -79,7 +117,7 @@ def attach_usb_log(session_dir: str) -> None:
         return
     try:
         path = os.path.join(session_dir, "logs", _config.log_filename)
-        _usb_handler = _make_rotating_handler(path, _config)
+        _usb_handler = BackgroundHandler(_make_rotating_handler(path, _config))
         logging.getLogger().addHandler(_usb_handler)
     except OSError as exc:
         logger.warning("Could not attach USB log handler: %s", exc)

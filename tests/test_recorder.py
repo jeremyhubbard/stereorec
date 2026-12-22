@@ -4,12 +4,14 @@ import logging
 import os
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
 from tests import fakes  # must come before stereorec imports
-from stereorec import audio, recorder
+from stereorec import audio, drive_writer, recorder
 from stereorec.config import Config
+from stereorec.drive_writer import BufferPool, DriveWriter
 
 MIC = "plughw:CARD=Device,DEV=0"
 
@@ -23,36 +25,38 @@ def tearDownModule():
 
 
 class OutputTest(unittest.TestCase):
-    def start(self, args, device=None, exits_on="eof"):
+    def start(self, device=None, exits_on="eof", **config):
         proc = fakes.FakeProc(exits_on)
-        output = audio.make_output(args, device, Config())
+        output = audio.make_output(mock.Mock(path="v.ts"), device, Config(**config))
         with mock.patch.object(audio.subprocess, "Popen", return_value=proc) as popen:
             output.start()
         return output, proc, popen.call_args[0][0]
 
-    def test_path_with_spaces_stays_one_argument(self):
-        path = "/media/pi/MY USB/STEREOREC/s/video.ts"
-        for device in (None, MIC):
-            _, _, command = self.start([path], device)
-            self.assertEqual(command[-1], path)
+    def test_ffmpeg_never_writes_to_the_drive(self):
+        for container, name in (("ts", "mpegts"), ("mp4", "mp4")):
+            output, proc, command = self.start(video_container=container)
+            self.assertEqual(command[-1], "pipe:1")
+            self.assertIn(name, command)
+            self.assertNotIn("v.ts", command)
+            output.writer.start.assert_called_once_with(proc.stdout)
 
     def test_microphone_only_when_there_is_one(self):
-        self.assertNotIn("alsa", self.start(["v.ts"])[2])
-        self.assertIn(MIC, self.start(["v.ts"], MIC)[2])
+        self.assertNotIn("alsa", self.start()[2])
+        self.assertIn(MIC, self.start(MIC)[2])
 
     def test_clean_stop(self):
-        output, proc, _ = self.start(["v.ts"])
+        output, proc, _ = self.start()
         output.stop()
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.calls, [])
 
     def test_stop_with_audio_terminates_and_waits(self):
-        output, proc, _ = self.start(["v.ts"], MIC, exits_on="term")
+        output, proc, _ = self.start(MIC, exits_on="term")
         output.stop()
         self.assertEqual(proc.calls, ["term"])
 
     def test_stop_returns_even_if_ffmpeg_never_exits(self):
-        output, proc, _ = self.start(["v.ts"], exits_on="never")
+        output, proc, _ = self.start(exits_on="never")
         output.stop()
         self.assertEqual(proc.calls, ["term", "kill"])
 
@@ -65,34 +69,48 @@ class RecorderTest(unittest.TestCase):
         self.proc = fakes.FakeProc()
         self.faults = []
         self.fault_raised = threading.Event()
-        self.fsync = mock.Mock()
         self.device = MIC
         self.grow = True
         for patcher in (
-            mock.patch.object(recorder, "_MONITOR_INTERVAL_S", 0.01),
-            mock.patch.object(recorder, "fsync_file", self.fsync),
+            mock.patch.object(recorder, "_MONITOR_INTERVAL_S", 0.05),
+            mock.patch.object(recorder, "_FINISH_WAIT_S", 0.2),
             mock.patch.object(audio, "resolve_audio_device", lambda config: self.device),
             mock.patch.object(audio.subprocess, "Popen", side_effect=lambda *a, **k: self.proc),
-            mock.patch.object(recorder.os.path, "getsize", self.getsize),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.size = 0
+        self.sent = b""
         self.picam2 = mock.Mock()
         self.picam2.start_recording.side_effect = self.start_recording
         self.picam2.stop_recording.side_effect = lambda: self.output.stop()
         self.rec = recorder.Recorder(
             mock.Mock(picam2=self.picam2), Config(), on_fault=self.on_fault
         )
+        self.addCleanup(self.rec.finish_writing, 10)
         self.addCleanup(self.rec.stop)
-
-    def getsize(self, path):
-        self.size += self.grow
-        return self.size
+        self.ended = threading.Event()
+        self.addCleanup(self.ended.set)
 
     def start_recording(self, encoder, output):
         self.output = output
         output.start()
+        threading.Thread(target=self.camera, args=(output,), daemon=True).start()
+
+    def camera(self, output):
+        """Delivers frames, like Picamera2's encoder thread."""
+        count = 0
+        while self.grow and output.recording and not self.ended.wait(0.002):
+            frame = b"%08d" % count * 64
+            output.outputframe(frame)
+            count += 1
+
+    def freeze_drive(self):
+        drive = fakes.FrozenDrive()
+        self.addCleanup(drive.thaw)
+        patcher = mock.patch.object(drive_writer, "open", drive.open, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return drive
 
     def on_fault(self, reason):
         self.faults.append(reason)
@@ -105,7 +123,6 @@ class RecorderTest(unittest.TestCase):
         self.assertTrue(self.start())
         self.proc.returncode = 1
         self.output.outputframe(b"x")  # Picamera2 now forgets the process
-        self.assertIsNone(self.output.ffmpeg)
         self.assertTrue(self.fault_raised.wait(5))
         self.assertEqual(self.faults, ["ffmpeg_exited"])
         self.rec.stop()
@@ -115,36 +132,44 @@ class RecorderTest(unittest.TestCase):
         self.assertIsNone(self.output.device)
 
     def test_drive_fault_keeps_audio(self):
-        with mock.patch.object(recorder, "is_writable_dir", return_value=False):
+        with mock.patch.object(
+            drive_writer, "open", side_effect=OSError("read-only file system"), create=True
+        ):
             self.start()
-            self.proc.returncode = 1
             self.assertTrue(self.fault_raised.wait(5))
-        self.assertEqual(self.faults, ["drive_unwritable"])
+        self.assertEqual(self.faults, ["drive_write_failed"])
         self.rec.stop()
         self.proc = fakes.FakeProc()
         self.start()
         self.assertEqual(self.output.device, MIC)
 
-    def test_footage_is_flushed_while_recording_and_on_stop(self):
-        flushed = threading.Event()
-        self.fsync.side_effect = lambda path: flushed.set()
+    def test_frozen_drive_does_not_disturb_recording_or_stopping(self):
+        drive = self.freeze_drive()
         self.start()
-        path = os.path.join(self.dir, "video.ts")
-        self.assertTrue(flushed.wait(5))
-        self.rec._monitor_stop.set()
-        self.rec._monitor_thread.join(5)
-        self.fsync.reset_mock()
+        self.assertTrue(drive.reached.wait(5))
+        self.assertFalse(self.fault_raised.wait(0.5))
+        self.assertGreater(self.output.writer.pending, 0)
+        began = time.monotonic()
         self.rec.stop()
-        self.fsync.assert_called_once_with(path)
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertFalse(self.rec.finish_writing(0.05))
 
-    def test_failed_flush_does_not_stop_recording(self):
-        self.fsync.side_effect = OSError("not supported")
-        self.start()
-        self.assertFalse(self.fault_raised.wait(0.1))
-        self.rec.stop()
-        self.assertFalse(self.rec.is_recording)
+        drive.thaw()
+        self.assertTrue(self.rec.finish_writing(10))
+        self.assertEqual(self.rec.unsaved_mb, 0)
+        with open(os.path.join(self.dir, "video.ts"), "rb") as fh:
+            data = fh.read()
+        self.assertEqual(len(data), self.output.writer.received)
+        self.assertEqual(data, b"".join(b"%08d" % i * 64 for i in range(len(data) // 512)))
 
-    def test_file_that_stops_growing_is_a_fault(self):
+    def test_new_recording_waits_while_the_buffer_is_mostly_full(self):
+        self.rec._pool.used = self.rec._pool.limit
+        self.assertFalse(self.start())
+        self.picam2.start_recording.assert_not_called()
+        self.rec._pool.used = 0
+        self.assertTrue(self.start())
+
+    def test_ffmpeg_that_goes_quiet_is_a_fault(self):
         self.grow = False
         self.start()
         self.assertTrue(self.fault_raised.wait(5))
@@ -154,7 +179,7 @@ class RecorderTest(unittest.TestCase):
         stop = threading.Event()
         stop.set()
         self.proc.returncode = 1
-        self.rec._handle_ffmpeg_exit(stop, "x", mock.Mock(device=MIC), 1)
+        self.rec._handle_ffmpeg_exit(stop, mock.Mock(device=MIC), 1)
         self.rec._raise_fault(stop, "no_growth")
         self.assertEqual(self.faults, [])
         self.assertFalse(self.rec._audio_failed)
@@ -168,6 +193,75 @@ class RecorderTest(unittest.TestCase):
         self.assertFalse(self.start())
         self.assertIsNotNone(self.proc.returncode)
         self.assertEqual(self.faults, ["start_failed"])
+
+
+class DriveWriterTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = os.path.join(tmp.name, "MY USB.ts")
+        self.drive = fakes.FrozenDrive()
+        self.pool = BufferPool(limit=300_000)
+        self.writer = DriveWriter(self.path, self.pool)
+        out, self.pipe = os.pipe()
+        self.stream = os.fdopen(out, "rb", buffering=0)
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+
+    def test_full_buffer_makes_ffmpeg_wait_then_nothing_is_lost(self):
+        data = os.urandom(1_000_000)
+        with mock.patch.object(drive_writer, "open", self.drive.open, create=True):
+            self.writer.start(self.stream)
+            feeder = threading.Thread(target=lambda: (os.write(self.pipe, data[:1]), self.feed(data[1:])))
+            feeder.start()
+            self.wait_until(lambda: self.writer.full)
+            self.assertLessEqual(self.pool.used, self.pool.limit)
+            self.assertTrue(feeder.is_alive())
+            self.drive.thaw()
+            feeder.join(10)
+            self.assertTrue(self.writer.wait(10))
+        self.assertFalse(self.writer.full)
+        self.assertEqual(self.pool.used, 0)
+        with open(self.path, "rb") as fh:
+            self.assertEqual(fh.read(), data)
+
+    def feed(self, data):
+        with os.fdopen(self.pipe, "wb") as pipe:
+            pipe.write(data)
+
+    def test_stopping_with_a_full_buffer_lets_ffmpeg_exit(self):
+        self.addCleanup(self.drive.thaw)
+        with mock.patch.object(drive_writer, "open", self.drive.open, create=True):
+            self.writer.start(self.stream)
+            feeder = threading.Thread(target=self.feed, args=(bytes(600_000),))
+            feeder.start()
+            self.wait_until(lambda: self.writer.full)
+            self.writer.finishing()
+            feeder.join(5)
+            self.assertFalse(feeder.is_alive())
+            self.drive.thaw()
+            self.assertTrue(self.writer.wait(10))
+
+    def test_failed_drive_releases_the_memory_and_ffmpeg(self):
+        self.writer = DriveWriter(os.path.join(self.path, "missing", "v.ts"), self.pool)
+        self.writer.start(self.stream)
+        self.feed(bytes(1_000_000))  # returns only if someone keeps reading
+        self.assertTrue(self.writer.wait(5))
+        self.wait_until(lambda: self.writer.received == 1_000_000)
+        self.assertIsNotNone(self.writer.error)
+        self.assertEqual(self.pool.used, 0)
+
+    def test_buffer_holds_the_configured_time_but_never_most_of_the_ram(self):
+        config = Config(write_buffer_s=60)
+        with mock.patch.object(drive_writer, "_available_memory", return_value=4 * 2**30):
+            limit = BufferPool.for_config(config).limit
+        self.assertGreaterEqual(limit, 60 * (config.bitrate + config.audio_bitrate) / 8)
+        with mock.patch.object(drive_writer, "_available_memory", return_value=100 * 2**20):
+            self.assertEqual(BufferPool.for_config(config).limit, 50 * 2**20)
 
 
 if __name__ == "__main__":

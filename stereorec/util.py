@@ -27,15 +27,6 @@ def _fsync_dir(dirpath: str) -> None:
         os.close(dirfd)
 
 
-def fsync_file(path: str) -> None:
-    """Flush everything written to ``path`` so far (by any process) to the drive."""
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def atomic_write_bytes(path: str, data: bytes) -> None:
     """Write ``data`` to ``path`` durably: temp file + fsync, rename, fsync dir."""
     dirpath = os.path.dirname(path) or "."

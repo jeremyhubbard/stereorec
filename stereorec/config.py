@@ -31,6 +31,7 @@ _POSITIVE_FIELDS = {
     "temp_poll_interval_s",
     "main_loop_interval_s",
     "log_max_bytes",
+    "write_buffer_s",
 }
 _NOT_NEGATIVE_FIELDS = {"min_free_mb", "low_space_warn_mb", "sensor_mode_index", "led_count"}
 _CHOICES = {"video_container": ("ts", "mp4")}
@@ -145,6 +146,9 @@ class Config:
     # Video output
     video_container: str = "ts"
     video_filename_prefix: str = "video"
+    # Seconds of footage to hold in RAM while the USB drive isn't accepting data
+    # (about 1.7 MB per second at the default bitrate). Only used when it's needed.
+    write_buffer_s: float = 90.0
 
     # Audio (USB microphone, muxed into the video file)
     audio_enabled: bool = True

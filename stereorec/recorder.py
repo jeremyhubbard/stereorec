@@ -13,17 +13,22 @@ import logging
 import os
 import threading
 import time
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from stereorec import audio
 from stereorec.camera_manager import CameraManager
 from stereorec.config import Config
+from stereorec.drive_writer import BufferPool, DriveWriter
 from stereorec.state_manager import StateManager
-from stereorec.util import fsync_file, is_writable_dir
 
 logger = logging.getLogger(__name__)
 
 _MONITOR_INTERVAL_S = 5.0
+# How long stop() waits for the drive to take the end of the file. After that it's
+# finished in the background, so a stuck drive doesn't delay the next recording.
+_FINISH_WAIT_S = 2.0
+# Log it when this much footage is waiting for the drive.
+_BACKLOG_WARN_S = 5.0
 
 
 class Recorder:
@@ -49,11 +54,19 @@ class Recorder:
         # numbers keep counting up across a failover to the backup drive, so the
         # order of a session's files is clear even when they're split over two drives.
         self._last_index = 0
+        self._pool = BufferPool.for_config(config)
+        self._writers: List[DriveWriter] = []  # those not yet known to be done
 
     def start(self, session_dir: str, state_manager: StateManager) -> bool:
         picam2 = self.camera_manager.picam2
         if picam2 is None:
             logger.warning("Camera not open -- cannot start recording")
+            return False
+        if self._pool.used > self._pool.limit // 2:
+            logger.warning(
+                "Not recording yet: the drive still has to take %d MB of earlier footage",
+                self.unsaved_mb,
+            )
             return False
         try:
             from picamera2.encoders import H264Encoder
@@ -70,19 +83,14 @@ class Recorder:
             )
             logger.info("Recording via Picamera2 H264Encoder (V4L2 hardware path on Pi 4)")
 
-            if self.config.video_container == "mp4":
-                # Fragmented MP4 keeps a crashed recording mostly playable, similar
-                # in spirit to MPEG-TS.
-                output_args = ["-movflags", "frag_keyframe+empty_moov", path]
-            else:
-                output_args = [path]
-
             if self._audio_failed:
                 audio_device = None
                 logger.warning("Audio disabled for this session after an earlier failure")
             else:
                 audio_device = audio.resolve_audio_device(self.config)
-            output = audio.make_output(output_args, audio_device, self.config)
+            writer = DriveWriter(path, self._pool)
+            output = audio.make_output(writer, audio_device, self.config)
+            self._writers = [w for w in self._writers if not w.done] + [writer]
 
             picam2.start_recording(encoder, output)
         except Exception:
@@ -109,7 +117,7 @@ class Recorder:
         self._monitor_thread = threading.Thread(
             target=self._monitor_loop,
             name="recorder",
-            args=(self._monitor_stop, path, output, state_manager),
+            args=(self._monitor_stop, output, state_manager),
             daemon=True,
         )
         self._monitor_thread.start()
@@ -127,66 +135,57 @@ class Recorder:
             index += 1
 
     def _monitor_loop(
-        self, stop: threading.Event, path: str, output, state_manager: StateManager
+        self, stop: threading.Event, output, state_manager: StateManager
     ) -> None:
-        """Watch one recording run: ffmpeg alive, file growing, footage flushed.
+        """Watch one recording run: ffmpeg alive and producing, drive keeping up.
 
-        Everything about the run is passed in rather than read from self: if a
-        slow drive makes this thread outlive stop()'s join, it must not mistake
-        the next run for its own.
+        Never touches the drive itself, so a stuck drive can't stop the watching.
+        Everything about the run is passed in rather than read from self: if this
+        thread outlives stop()'s join, it must not mistake the next run for its own.
         """
+        writer = output.writer
+        behind = False
         last_size: Optional[int] = None
-        sync_warned = False
         while not stop.wait(_MONITOR_INTERVAL_S):
+            if writer.error is not None:
+                self._raise_fault(stop, "drive_write_failed")
+                return
+
             proc = output.process
             returncode = proc.poll() if proc is not None else None
             if returncode is not None:
-                self._handle_ffmpeg_exit(stop, path, output, returncode)
+                self._handle_ffmpeg_exit(stop, output, returncode)
                 return
 
-            try:
-                size = os.path.getsize(path)
-            except OSError:
-                logger.error("Recording output missing: %s", path)
-                self._raise_fault(stop, "output_missing")
-                return
-
+            size = writer.received
             if last_size is not None and size <= last_size:
-                logger.error("Recording output not growing: %s", path)
-                self._raise_fault(stop, "no_growth")
+                logger.error("Recording not growing: %s", writer.path)
+                self._raise_fault(stop, "drive_stuck" if writer.full else "no_growth")
                 return
             last_size = size
 
-            # Without this, footage sits in RAM until the kernel gets round to
-            # writing it (about 30s by default), and a power cut loses all of it.
-            try:
-                fsync_file(path)
-            except OSError as exc:
-                if not sync_warned:
-                    logger.warning("Could not flush %s to the drive: %s", path, exc)
-                    sync_warned = True
+            backlog = writer.seconds(writer.pending)
+            if backlog > _BACKLOG_WARN_S:
+                logger.warning(
+                    "The drive isn't keeping up: %.0fs of video is waiting in memory", backlog
+                )
+                behind = True
+            elif behind:
+                logger.info("The drive has caught up")
+                behind = False
 
             if stop.is_set():
                 return
             state_manager.touch()
 
     def _handle_ffmpeg_exit(
-        self, stop: threading.Event, path: str, output, returncode: int
+        self, stop: threading.Event, output, returncode: int
     ) -> None:
-        # ffmpeg only exits by itself if something broke: either the drive
-        # (yanked, or read-only after a filesystem error) or, with audio on,
-        # most likely the microphone. Check the drive first, so a drive fault
-        # doesn't cost audio on the drive recording fails over to.
+        # ffmpeg only exits by itself if something broke. It never touches the
+        # drive, so with audio on, that's most likely the microphone.
         if stop.is_set():
             return
-        logger.error("ffmpeg exited unexpectedly (code %s) while recording %s", returncode, path)
-        if not is_writable_dir(os.path.dirname(path)):
-            logger.error(
-                "The recording drive stopped accepting writes -- treating this as "
-                "a drive fault, not a microphone fault (audio stays on)"
-            )
-            self._raise_fault(stop, "drive_unwritable")
-            return
+        logger.error("ffmpeg exited unexpectedly (code %s) while recording %s", returncode, output.writer.path)
         if output.device:
             logger.warning(
                 "Disabling audio (%s) for the rest of this session -- "
@@ -218,22 +217,52 @@ class Recorder:
                     finalize_start = time.monotonic()
                     picam2.stop_recording()
                     logger.info(
-                        "Recording finalized: %s (stop_recording took %.1fs)",
+                        "Recording stopped: %s (stop_recording took %.1fs)",
                         self._current_path,
                         time.monotonic() - finalize_start,
                     )
                 except Exception:
                     logger.exception("Error stopping recording")
-            try:
-                fsync_file(self._current_path)
-            except OSError as exc:  # expected if the drive was pulled
-                logger.warning("Could not flush %s to the drive: %s", self._current_path, exc)
             self._recording = False
+            self._report_writer(self._writers[-1])
 
         if state_manager is not None:
             state_manager.set_recording_active(False)
 
         logger.debug("Recorder.stop() total: %.1fs", time.monotonic() - stop_start)
+
+    def _report_writer(self, writer: DriveWriter) -> None:
+        finished = writer.wait(_FINISH_WAIT_S)
+        if writer.error is not None:
+            return  # already logged, and expected if the drive was pulled
+        logger.info(
+            "%s: %d MB, at most %.1fs of it waiting for the drive at once",
+            os.path.basename(writer.path),
+            writer.received // 2**20,
+            writer.seconds(writer.max_pending),
+        )
+        if not finished:
+            logger.warning(
+                "The drive still has to take %d MB of %s -- finishing it in the background",
+                writer.pending // 2**20,
+                writer.path,
+            )
+
+    def finish_writing(self, timeout: float) -> bool:
+        """Before exiting: wait for footage that's still in RAM. False if some was lost."""
+        deadline = time.monotonic() + timeout
+        for writer in self._writers:
+            if not writer.wait(max(0.0, deadline - time.monotonic())):
+                logger.error(
+                    "The drive is stuck -- giving up on the last %d MB of %s",
+                    writer.pending // 2**20,
+                    writer.path,
+                )
+        return all(writer.done for writer in self._writers)
+
+    @property
+    def unsaved_mb(self) -> int:
+        return self._pool.used // 2**20
 
     @property
     def is_recording(self) -> bool:

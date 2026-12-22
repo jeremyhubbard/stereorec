@@ -24,6 +24,7 @@ import subprocess
 from typing import List, Optional
 
 from stereorec.config import Config
+from stereorec.drive_writer import DriveWriter
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +37,7 @@ _CARD_ID_RE = re.compile(r"CARD=([^,]+)")
 # With a live audio input ffmpeg never reaches EOF on its own, so it is always
 # terminated (SIGTERM -> clean trailer/flush) once this expires.
 _AUDIO_STOP_GRACE_S = 2.0
-# Without audio, ffmpeg exits by itself at end of video; this only bounds the wait
-# if the drive hangs.
+# Without audio, ffmpeg exits by itself at end of video; this only bounds the wait.
 _VIDEO_STOP_GRACE_S = 10.0
 # How long to wait after SIGTERM (and then after SIGKILL) for ffmpeg to exit.
 _EXIT_WAIT_S = 5.0
@@ -121,18 +121,18 @@ class RecorderFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
 
     Only outputframe() is reused. The stock class falls short in ways that matter here:
 
-    * It splits its output string on whitespace, so a drive mounted at e.g.
-      "/media/pi/MY USB" can never be recorded to. ``output_args`` is a list.
+    * Its ffmpeg writes to the drive itself, so the camera stops whenever the drive
+      pauses. Here ffmpeg writes to a pipe, and ``writer`` does the rest.
     * Up to v0.3.34 it drops its ffmpeg reference as soon as a write fails, which
       hides the exit from the recorder's monitor. ``process`` keeps it until stop().
-    * Its video-only stop() waits for ffmpeg forever, so a hung drive would hang
-      the orchestrator.
+    * Its video-only stop() waits for ffmpeg forever, which could hang the
+      orchestrator.
     * Its audio input is hard-coded to PulseAudio (see the module docstring).
     """
 
-    def __init__(self, output_args: List[str], device: Optional[str], config: Config):
-        super().__init__(" ".join(output_args))
-        self.output_args = list(output_args)
+    def __init__(self, writer: DriveWriter, device: Optional[str], config: Config):
+        super().__init__(writer.path)
+        self.writer = writer
         self.device = device
         self.config = config
         self.process: Optional[subprocess.Popen] = None
@@ -157,34 +157,48 @@ class RecorderFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
             "-thread_queue_size", "64",
             "-i", "-",
         ]
+        if config.video_container == "mp4":
+            # Fragmented MP4 keeps a crashed recording mostly playable, similar
+            # in spirit to MPEG-TS.
+            container = ["-f", "mp4", "-movflags", "frag_keyframe+empty_moov"]
+        else:
+            container = ["-f", "mpegts"]
         # fmt: on
         return (
-            ["ffmpeg", "-loglevel", "warning", "-y"]
+            ["ffmpeg", "-loglevel", "warning"]
             + audio_input
             + video_input
             + audio_codec
             + ["-c:v", "copy"]
-            + self.output_args
+            + container
+            + ["pipe:1"]
         )
 
     def start(self) -> None:
         command = self.command()
         logger.debug("ffmpeg command: %s", command)
         self.process = subprocess.Popen(
-            command, stdin=subprocess.PIPE, preexec_fn=_kill_with_parent
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            preexec_fn=_kill_with_parent,
         )
+        self.writer.start(self.process.stdout)
         self.ffmpeg = self.process  # what the inherited outputframe() writes to
         # Skip FfmpegOutput.start() (it would launch its own ffmpeg); the base
         # Output.start() just flips the recording flag.
         Output.start(self)
 
     def stop(self) -> None:
-        """Finalize the file. Returns once ffmpeg has exited, in bounded time.
+        """End the stream. Returns once ffmpeg has exited, in bounded time.
+
+        The end of the file may still be in RAM then: see ``writer.wait()``.
 
         Waiting for the exit also means the microphone is released before
         recovery starts the next file, which would otherwise find it busy.
         """
         Output.stop(self)
+        self.writer.finishing()
         proc, self.process = self.process, None
         self.ffmpeg = None
         if proc is None:
@@ -210,13 +224,13 @@ class RecorderFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
         try:
             proc.wait(timeout=_EXIT_WAIT_S)
         except subprocess.TimeoutExpired:
-            logger.error("ffmpeg is still running after SIGKILL (stuck on a dead drive?)")
+            logger.error("ffmpeg is still running after SIGKILL")
 
 
 def make_output(
-    output_args: List[str], device: Optional[str], config: Config
+    writer: DriveWriter, device: Optional[str], config: Config
 ) -> RecorderFfmpegOutput:
     """Build the Picamera2 output: with audio if a device was found, else video-only."""
     if not _PICAMERA2_OUTPUTS_AVAILABLE:
         raise RuntimeError("picamera2 outputs unavailable")
-    return RecorderFfmpegOutput(output_args, device, config)
+    return RecorderFfmpegOutput(writer, device, config)

@@ -8,7 +8,7 @@ import logging
 import os
 import threading
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from stereorec.states import State, transition_allowed
 from stereorec.util import atomic_write_json
@@ -16,11 +16,16 @@ from stereorec.util import atomic_write_json
 logger = logging.getLogger(__name__)
 
 STATE_FILENAME = "state.json"
-_TOUCH_INTERVAL_S = 5.0
+_TOUCH_INTERVAL_S = 30.0
 
 
 class StateManager:
-    """Owns state.json for one session. Only the orchestrator thread should call this."""
+    """Owns state.json for one session on one drive.
+
+    The file is written by a thread of its own, so a drive that's stuck never
+    blocks the caller. Only the newest state matters: if several changes pile up,
+    the ones in between are skipped.
+    """
 
     def __init__(
         self, session_dir: str, session_id: str, pid: int, drive: Optional[str] = None
@@ -38,6 +43,10 @@ class StateManager:
         self.video_files: List[str] = []
         self.current_video_file: Optional[str] = None
         self._last_touch = 0.0
+        self._changed = threading.Condition()
+        self._unwritten: Optional[Tuple[str, dict]] = None
+        self._writing = False
+        threading.Thread(target=self._write_loop, name="state-writer", daemon=True).start()
         self._write()
 
     def transition(self, new_state: State) -> bool:
@@ -83,10 +92,34 @@ class StateManager:
             "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "pid": self.pid,
         }
-        try:
-            atomic_write_json(os.path.join(self.session_dir, STATE_FILENAME), data)
-        except OSError as exc:
-            logger.error("Failed to write %s: %s", STATE_FILENAME, exc)
+        with self._changed:
+            self._unwritten = (self.session_dir, data)
+            self._changed.notify_all()
+
+    def _write_loop(self) -> None:
+        while True:
+            with self._changed:
+                self._writing = False
+                self._changed.notify_all()
+                while self._unwritten is None:
+                    self._changed.wait()
+                session_dir, data = self._unwritten
+                self._unwritten = None
+                self._writing = True
+            try:
+                # The write would create a missing folder. If the drive was just
+                # pulled, that would be on the SD card.
+                if os.path.isdir(session_dir):
+                    atomic_write_json(os.path.join(session_dir, STATE_FILENAME), data)
+            except OSError as exc:
+                logger.error("Failed to write %s: %s", STATE_FILENAME, exc)
+
+    def flush(self, timeout: float) -> bool:
+        """Wait until the newest state is on the drive. False if it took too long."""
+        with self._changed:
+            return self._changed.wait_for(
+                lambda: self._unwritten is None and not self._writing, timeout
+            )
 
 
 def read_previous(session_dir: str) -> Optional[dict]:

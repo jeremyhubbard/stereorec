@@ -3,8 +3,10 @@
 Import this before any stereorec module: it registers a fake ``picamera2``.
 """
 
+import os
 import subprocess
 import sys
+import threading
 import types
 
 
@@ -60,6 +62,7 @@ class FakeStdin:
     def write(self, data):
         if self.proc.returncode is not None:
             raise BrokenPipeError()
+        os.write(self.proc.pipe_in, data)  # "muxed": straight through
 
     def close(self):
         if self.proc.exits_on == "eof":
@@ -67,13 +70,25 @@ class FakeStdin:
 
 
 class FakeProc:
-    """A fake ffmpeg process. exits_on: "eof", "term", "kill" or "never"."""
+    """A fake ffmpeg with a real stdout pipe. exits_on: "eof", "term", "kill" or "never"."""
 
     def __init__(self, exits_on="eof"):
         self.exits_on = exits_on
-        self.returncode = None
+        pipe_out, self.pipe_in = os.pipe()
+        self.stdout = os.fdopen(pipe_out, "rb", buffering=0)
+        self._returncode = None
         self.stdin = FakeStdin(self)
         self.calls = []
+
+    @property
+    def returncode(self):
+        return self._returncode
+
+    @returncode.setter
+    def returncode(self, code):
+        if self._returncode is None:
+            os.close(self.pipe_in)
+        self._returncode = code
 
     def poll(self):
         return self.returncode
@@ -93,3 +108,35 @@ class FakeProc:
         self.calls.append("kill")
         if self.exits_on == "kill":
             self.returncode = -9
+
+
+class FrozenDrive:
+    """Replaces open() in drive_writer: writes hang until thaw(), like a stuck USB drive."""
+
+    def __init__(self):
+        self.moving = threading.Event()
+        self.reached = threading.Event()  # a write is now hanging
+
+    def thaw(self):
+        self.moving.set()
+
+    def open(self, path, mode, buffering):
+        drive = self
+        real = open(path, mode, buffering=buffering)
+
+        class File:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                real.close()
+
+            def fileno(self):
+                return real.fileno()
+
+            def write(self, data):
+                drive.reached.set()
+                drive.moving.wait(20)
+                return real.write(data[:1000])  # drives may also take only part of it
+
+        return File()

@@ -44,6 +44,10 @@ JOURNAL_TAIL_SECONDS = 10
 # Recording must run this long before earlier failures are forgotten. Otherwise
 # a camera that starts fine but stalls every few seconds would never reach ERROR.
 HEALTHY_RECORDING_S = 60.0
+# On shutdown, how long a slow drive gets to take the footage still in RAM, and then
+# state.json. Together with the other steps, must fit in the service's TimeoutStopSec.
+SHUTDOWN_WRITE_S = 30.0
+SHUTDOWN_STATE_S = 5.0
 
 
 class RecorderApp:
@@ -234,10 +238,11 @@ class RecorderApp:
             free_mb = free_space_mb(self.session_dir) if self.session_dir else None
         except OSError:  # the drive may be the thing that just failed
             free_mb = None
-        return "cpu_temp={} throttled={} free_mb={}".format(
+        return "cpu_temp={} throttled={} free_mb={} unsaved_mb={}".format(
             f"{temp:.1f}C" if temp is not None else "unknown",
             throttled if throttled else "unknown",
             f"{free_mb:.0f}" if free_mb is not None else "unknown",
+            self.recorder.unsaved_mb,
         )
 
     def _drive_state(self) -> None:
@@ -555,7 +560,12 @@ class RecorderApp:
         self._ensure_stopped()
         self.led_manager.close()
         self.thermal_manager.stop()
-        self._set_state(State.SHUTDOWN)  # last state.json write, before unmounting
+        self.recorder.finish_writing(SHUTDOWN_WRITE_S)
+        self._recovery_step_done()
+        self._set_state(State.SHUTDOWN)
+        # The last state.json write has to land before the drive is unmounted.
+        if self.state_manager is not None:
+            self.state_manager.flush(SHUTDOWN_STATE_S)
         self.usb_manager.stop()
         if self.state_manager is not None:
             self._release_active_drive()  # closes the USB log so the drive can unmount

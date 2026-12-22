@@ -1,6 +1,8 @@
 """The orchestrator's recovery and failover, plus camera and drive lookup."""
 
+import json
 import logging
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,7 +13,7 @@ from unittest import mock
 
 from tests import fakes  # noqa: F401  (must come before stereorec imports)
 from stereorec import app as app_module
-from stereorec import camera_manager, logging_setup, usb_manager, util
+from stereorec import camera_manager, logging_setup, state_manager, usb_manager, util
 from stereorec.config import Config
 from stereorec.states import State
 
@@ -85,7 +87,12 @@ class RecoveryTest(unittest.TestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.addCleanup(self.finish_state_writes)
         self.addCleanup(logging_setup.detach_usb_log)
+
+    def finish_state_writes(self):
+        for manager in self.app._drive_state_managers.values():
+            manager.flush(5)
 
     def active(self):
         return self.app._active_label
@@ -116,6 +123,23 @@ class RecoveryTest(unittest.TestCase):
         self.app._tick()
         self.assertEqual(self.recorder.stops, 1)
         self.assertTrue(self.recorder.is_recording)
+
+    def test_shutdown_saves_everything_before_unmounting(self):
+        self.app._tick()
+        steps = mock.Mock()
+        self.app.thermal_manager = mock.Mock()
+        self.recorder.finish_writing = steps.finish_writing
+        self.app.usb_manager.unmount_owned = steps.unmount
+        session = os.path.join(self.drives["A"], "STEREOREC", "session", "state.json")
+
+        def unmount():
+            with open(session, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["state"], "SHUTDOWN")
+
+        steps.unmount.side_effect = unmount
+        with mock.patch.object(app_module.logging, "shutdown"):
+            self.app._shutdown()
+        self.assertEqual([call[0] for call in steps.mock_calls], ["finish_writing", "unmount"])
 
     def test_returning_primary_does_not_interrupt_backup(self):
         self.app._tick()
@@ -205,6 +229,55 @@ class RecoveryTest(unittest.TestCase):
         self.camera.works = False
         self.app._ensure_recording()
         self.pings.assert_not_called()
+
+
+class StuckDriveTest(unittest.TestCase):
+    """Neither state.json nor the log may block their callers."""
+
+    def setUp(self):
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+
+    def test_state_writes_do_not_block_and_the_newest_wins(self):
+        written = []
+
+        def slow_write(path, data):
+            self.release.wait(10)
+            written.append(data["state"])
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            state_manager, "atomic_write_json", slow_write
+        ):
+            manager = state_manager.StateManager(tmp, "s", 1)
+            for state in (State.RECOVERING, State.RECORDING, State.SHUTDOWN):
+                manager.transition(state)
+            self.assertFalse(manager.flush(0.05))
+            self.release.set()
+            self.assertTrue(manager.flush(5))
+        self.assertEqual(written[-1], "SHUTDOWN")
+        self.assertLessEqual(len(written), 2)
+
+    def test_state_is_not_written_to_a_drive_that_is_gone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gone = os.path.join(tmp, "unmounted")
+            self.assertTrue(state_manager.StateManager(gone, "s", 1).flush(5))
+            self.assertFalse(os.path.exists(gone))
+
+    def test_logging_does_not_block(self):
+        seen = []
+
+        class Slow(logging.Handler):
+            def emit(handler, record):
+                self.release.wait(10)
+                seen.append(record.getMessage())
+
+        handler = logging_setup.BackgroundHandler(Slow())
+        for i in range(3):
+            handler.handle(logging.makeLogRecord({"msg": "line %d", "args": (i,)}))
+        self.assertEqual(seen, [])
+        self.release.set()
+        handler.close()
+        self.assertEqual(seen, ["line 0", "line 1", "line 2"])
 
 
 class CameraOpenTest(unittest.TestCase):

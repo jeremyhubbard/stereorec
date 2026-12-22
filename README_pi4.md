@@ -47,8 +47,13 @@ STEREOREC/20260530_213100/video.ts
   cut is still largely playable up to the point of truncation. The container is configurable
   via `video_container` (`"ts"` default, or `"mp4"` using fragmented MP4 so a crash still
   leaves a mostly-playable file — see the Configuration section).
-* **Footage is flushed to the drive every 5 s** (`fsync`), and again when a file is finalized,
-  so a power cut costs seconds of video rather than whatever the kernel was still holding in RAM.
+* **A slow drive doesn't stop the camera.** ffmpeg writes to a buffer in RAM and a separate thread
+  copies it to the drive (`drive_writer.py`), so the drive can pause for up to `write_buffer_s`
+  (90 s) without losing a frame. State and log writes have their own threads for the same reason.
+* **A power cut costs about the last 30 s of video**, which is how long the kernel may hold data in
+  RAM, plus whatever the buffer holds if the drive is stuck at that moment. Footage used to be forced
+  out every 5 s, but on a slow drive that itself froze the picture for seconds at a time. A finished
+  file is still flushed (`fsync`) right away.
 * Progress and status are persisted to `state.json` (below) so a crash can be reconciled on
   the next boot.
 * **A session can produce more than one video file.** If recording is safely stopped and
@@ -142,7 +147,7 @@ the core invariant that prevents state drift.
 | main / orchestrator | `app.py` | the single tick loop: handles faults, drives state, pets the watchdog | — |
 | `usb-poller` | `usb_manager.py` | every `usb_poll_interval_s`: finds USB drives, mounts unmounted ones, cleans up dead mounts | publishes a thread-safe, priority-ordered `{drive id: mount_path}` snapshot of writable drives; the orchestrator reads `mounts()` on its own thread and picks the drive |
 | `frame-health` | `camera_manager.py` | a monitor that flags a stall if no frame arrives for `frame_stall_threshold_s` | `set_stall_callback` → sets `_stall_pending` flag |
-| `recorder` | `recorder.py` | watches the recording: ffmpeg alive, file growing, footage flushed | `on_fault` callback → sets `_fault_pending` flag |
+| `recorder` | `recorder.py` | watches the recording: ffmpeg alive and producing, drive keeping up | `on_fault` callback → sets `_fault_pending` flag |
 
 The camera's own `pre_callback` (run by Picamera2 inside libcamera's thread) also fires per
 frame; it does nothing but update a timestamp for the frame-health monitor.
@@ -172,7 +177,7 @@ conditions. On any fault:
 |---|---|---|
 | USB removed | poller marks mount gone (write-probe also catches stale mounts) | safe-stop (finalizing the current file); continue on the backup drive in a **new** file if one is configured and present (see [Backup drive failover](#backup-drive-failover)), otherwise `RECOVERING` and auto-resume into a **new** video file on reinsert |
 | Camera stall | frame-health monitor: no frame for `frame_stall_threshold_s` | log `Camera stall detected`, restart camera pipeline, resume into a new video file |
-| Encoder/recorder fault | ffmpeg exits, or the file is missing or stops growing | log `Recording fault (...)`, tear down + retry (bounded, then `ERROR` but keeps self-healing) |
+| Encoder/recorder fault | ffmpeg exits or stops producing, a write to the drive fails, or the buffer fills up | log `Recording fault (...)`, tear down + retry (bounded, then `ERROR` but keeps self-healing) |
 | Process crash / power loss | systemd `Restart=always`; boot reconciliation | start a new session; every already-finalized file stays playable, at most the last one is truncated at the crash point |
 | Process hang | systemd `WatchdogSec` (sd_notify pings stop) | systemd restarts the process; `stereorec-failure-report@.service` also fires (see [Diagnosing watchdog/crash restarts](#diagnosing-watchdogcrash-restarts)) |
 | Low disk space | `shutil.disk_usage` gate vs `min_free_mb` | finalize the current file and fail over to the backup drive if it has room; otherwise refuse to start / stop recording (keeping every recorded file), notify `LOW_SPACE`, return to `IDLE` |
@@ -190,6 +195,7 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── app.py               # orchestrator: state machine, watchdog, recovery
 │   ├── config.py            # all tunables (+ JSON/env overrides)
 │   ├── states.py            # state machine + transition rules
+│   ├── drive_writer.py      # RAM buffer between ffmpeg and the USB drive
 │   ├── state_manager.py     # thread-safe persistent state.json
 │   ├── usb_manager.py       # labelled-drive detection + hotplug polling
 │   ├── camera_manager.py    # Picamera2 wrapper + frame-health monitor
@@ -853,6 +859,22 @@ are clamped.
 > H.264 levels — the Pi will encode it, but many players/decoders won't open a frame that big,
 > so verify your playback/merge chain.
 
+### Testing frame sizes
+**The Pi 4's H.264 encoder takes at most 1920×1920.** It doesn't refuse a wider frame: it drops
+everything past column 1920. At `2028` wide that's the outer 108 columns of the right eye, and the
+recorder's log still says `2028`. Check the file itself with `ffprobe`.
+
+`tools/test_frame_size.py` records a short clip at several sizes that fit, with both eyes squeezed
+in whole, reports what was really saved, and names the best one: the most of the scene, then the
+most detail, at a steady 30 fps:
+```bash
+sudo systemctl stop stereorec
+sudo /opt/stereorec/venv/bin/python /opt/stereorec/tools/test_frame_size.py
+sudo systemctl start stereorec
+```
+It takes about 2 minutes and doesn't change `config.json`. The clips, stills and `report.txt` go to
+`STEREOREC/frame_size_tests/<time>/` on the USB drive.
+
 ### Verifying the hardware encoder is being used
 The encoded file **does not record** whether hardware or software H.264 was used, so you check
 at **runtime, in a separate terminal (or SSH session), while a recording is active** — these
@@ -1067,10 +1089,9 @@ system, and the service runs as root, so it can open the device.
   the rest of the session**, so the resumed file (`video_2.ts`, ...) is video-only. Restarting
   the service re-enables it. Look for `Recording audio from ...` / `Disabling audio ...` in
   `stereorec.log`.
-* **A drive fault doesn't cost audio.** ffmpeg also exits when the recording drive is yanked
-  or goes read-only after a filesystem error. In that case the recorder first checks whether
-  the drive still accepts writes. If it doesn't, it raises a `drive_unwritable` fault instead,
-  and audio stays on for the file on the drive it fails over to.
+* **A drive fault doesn't cost audio.** ffmpeg never writes to the drive itself, so if the drive is
+  yanked or goes read-only, the recorder sees that separately (a `drive_write_failed` fault), and
+  audio stays on for the file on the drive it fails over to.
 * **Stop cost.** With audio on, a stop takes about 2 s longer. ffmpeg's live mic input never
   reaches end-of-file, so after the video drains, ffmpeg is sent SIGTERM; it still writes a
   clean file.
@@ -1198,6 +1219,7 @@ overrides in this order (later wins):
 |---|---|---|
 | `video_container` | `"ts"` | `"ts"` (MPEG-TS, crash-resilient) or `"mp4"` (fragmented MP4 via `-movflags frag_keyframe+empty_moov`, so a crash still leaves a mostly-playable file). |
 | `video_filename_prefix` | `"video"` | Base filename; `<prefix>.<ext>`, then `<prefix>_2.<ext>`, `<prefix>_3.<ext>`, ... on each resume within a session. |
+| `write_buffer_s` | `90` | Seconds of footage to hold in RAM while the USB drive isn't accepting data (about 1.7 MB per second at the default bitrate; never more than half the free RAM). |
 
 **Audio** (see [USB microphone audio](#usb-microphone-audio))
 | Field | Default | Purpose |
@@ -1255,6 +1277,15 @@ overrides in this order (later wins):
 ---
 
 ## Testing & fault-injection
+
+### On the Pi: test the real hardware
+One command tests the USB drives, the frame sizes and a real recording, and saves a report:
+```bash
+sudo /opt/stereorec/venv/bin/python /opt/stereorec/tools/hardware_test.py
+```
+It takes about 12 minutes, stops the recorder while it runs, and starts it again at the end. Keep the
+camera still and pointed at something detailed. Results go to
+`STEREOREC/hardware_tests/<time>/` on the USB drive.
 
 You can exercise most logic on a dev machine (Picamera2 absent → those subsystems
 degrade gracefully and log warnings) but full recording requires the Pi + cameras.
