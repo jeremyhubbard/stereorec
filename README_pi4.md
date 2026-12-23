@@ -581,6 +581,8 @@ Off by default.
   still pauses recording at 80 °C, and the page has no new pictures until recording resumes.
 * **Two passwords,** one for the Wi-Fi and one for the page. `setup` makes them up. They're stored
   only on the Pi, never in the repo. Phones can reach the page and nothing else on the Pi.
+* **Picture upside down?** The "Flip 180°" button turns it, and the phone remembers that. It only
+  changes the page, never the recording.
 * **Recording comes first.** The recorder copies a small picture only when an open page asks for
   one, and stops doing that if it ever takes too long. The page is a separate low-priority program.
 

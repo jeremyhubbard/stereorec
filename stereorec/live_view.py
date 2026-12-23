@@ -53,6 +53,8 @@ form { max-width: 360px; margin: 15vh auto 0; }
 .eye { flex: 1 1 320px; aspect-ratio: 16 / 9; overflow: hidden; background: #222; }
 .eye img { display: block; width: 200%; height: 100%; }
 .right img { margin-left: -100%; }
+.flipped .eye { transform: rotate(180deg); }
+#flip { width: auto; margin-top: 0; }
 </style></head><body>
 """
 
@@ -65,13 +67,22 @@ LOGIN_PAGE = (
 """
 )
 
-# The recording holds both eyes side by side, each squeezed to half its width.
+# The recording holds both eyes side by side, each squeezed to half its width. The button is
+# for cameras mounted upside down. Like the stitching, it turns each eye where it is.
 LIVE_PAGE = (
     _HEAD
     + """<p id="status">Waiting for a picture...</p>
+<button id="flip" type="button">Flip 180&deg;</button>
 <div id="eyes"><div class="eye"><img alt=""></div><div class="eye right"><img alt=""></div></div>
 <script>
 const images = document.querySelectorAll("img"), status = document.getElementById("status");
+const eyes = document.getElementById("eyes");
+// The phone remembers the choice. If it refuses to store it, the button still works.
+try { eyes.classList.toggle("flipped", localStorage.getItem("flipped") === "yes"); } catch (error) {}
+document.getElementById("flip").onclick = () => {
+  const flipped = eyes.classList.toggle("flipped");
+  try { localStorage.setItem("flipped", flipped ? "yes" : "no"); } catch (error) {}
+};
 let shown = null;
 async function next() {
   if (!document.hidden) {
