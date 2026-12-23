@@ -49,7 +49,8 @@ Decided 2026-12-22:
 - Two passwords, one for the Wi-Fi and one for the page. They are kept on the Pi only, because the
   repo is public. Phones on this network can reach the page and nothing else on the Pi.
 - Pictures are made only while someone has the page open. The page is a separate, low-priority
-  program, and the live view turns off when the Pi gets too hot.
+  program.
+- The live view has no heat limit of its own: the recorder's heat protection is enough (2026-12-23).
 
 Background:
 

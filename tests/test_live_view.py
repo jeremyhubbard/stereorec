@@ -234,7 +234,7 @@ class RealPictureTest(unittest.TestCase):
 
 
 class SwitchOffTest(unittest.TestCase):
-    def reason(self, phones, temp=50.0, last_picture=None):
+    def reason(self, phones, last_picture=None):
         """(reason, minutes until it switched off), with a clock that only sleep() moves."""
         clock = [1000.0]
         server = mock.Mock(last_picture_request=last_picture)
@@ -245,7 +245,7 @@ class SwitchOffTest(unittest.TestCase):
 
         with mock.patch.object(live_view.time, "monotonic", lambda: clock[0]), mock.patch.object(
             live_view, "phones_connected", lambda: phones(clock[0] - 1000)
-        ), mock.patch.object(live_view, "read_cpu_temp_c", return_value=temp):
+        ):
             reason = live_view.wait_until_done(server, Config(), sleep)
         return reason, (clock[0] - 1000) / 60
 
@@ -262,11 +262,6 @@ class SwitchOffTest(unittest.TestCase):
         self.assertAlmostEqual(self.reason(lambda now: None)[1], 10, delta=0.2)
         minutes = self.reason(lambda now: None, last_picture=1300.0)[1]
         self.assertAlmostEqual(minutes, 15, delta=0.2)
-
-    def test_too_hot_even_with_someone_watching(self):
-        reason, minutes = self.reason(lambda now: 1, temp=75.0)
-        self.assertIn("75.0C", reason)
-        self.assertEqual(minutes, 0)
 
     def test_counting_phones(self):
         out = "Station aa:bb (on wlan0)\n\tinactive time: 1 ms\nStation cc:dd (on wlan0)\n"

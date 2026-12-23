@@ -2,7 +2,7 @@
 
 Run by systemd/stereorec-live-view.service as an unprivileged user, on the Wi-Fi network
 that tools/live_view_network.py makes. It exits when nobody has been connected for a
-while or the Pi gets too hot, and the service then turns the Wi-Fi off.
+while, and the service then turns the Wi-Fi off.
 
 It never touches the camera or the drives. It asks the recorder for a picture through
 stereorec/preview.py, and only while someone who knows the password has the page open.
@@ -26,7 +26,6 @@ from urllib.parse import parse_qs
 
 from stereorec.config import Config
 from stereorec.preview import LIVE_DIR, PICTURE_NAME, WANTED_NAME
-from stereorec.util import read_cpu_temp_c
 
 logger = logging.getLogger(__name__)
 
@@ -262,9 +261,6 @@ def wait_until_done(server: LiveViewServer, config: Config, sleep=time.sleep) ->
     last_used = time.monotonic()
     warned = False
     while True:
-        temp = read_cpu_temp_c()
-        if temp is not None and temp >= config.live_view_max_temp_c:
-            return f"the CPU is at {temp:.1f}C"
         phones = phones_connected()
         if phones is None and not warned:
             logger.warning("Can't count the connected phones -- going by who has the page open")

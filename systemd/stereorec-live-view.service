@@ -17,7 +17,7 @@ WorkingDirectory=/opt/stereorec
 Environment=STEREOREC_CONFIG=/opt/stereorec/config.json
 Environment=PYTHONDONTWRITEBYTECODE=1
 LoadCredential=page-password:/etc/stereorec-live-view-password
-# Only after a crash. When it exits by itself (nobody connected, or too hot), it stays
+# Only after a crash. When it exits by itself (nobody connected), it stays
 # off until the next restart of the Pi.
 Restart=on-failure
 RestartSec=10

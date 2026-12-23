@@ -575,8 +575,10 @@ Shows what the camera sees on a phone, without internet: the Pi makes its own Wi
 (`StereoRec`) with a page at `http://10.5.5.1`. A new picture appears about every 2 seconds.
 Off by default.
 
-* **When it's on:** from power-up until nobody has been connected for 10 minutes, or the CPU
-  reaches 75 °C. The Wi-Fi then stays off until the Pi restarts.
+* **When it's on:** from power-up until nobody has been connected for 10 minutes. The Wi-Fi
+  then stays off until the Pi restarts.
+* **Heat:** it has no limit of its own. The recorder's [thermal protection](#thermal-protection)
+  still pauses recording at 80 °C, and the page has no new pictures until recording resumes.
 * **Two passwords,** one for the Wi-Fi and one for the page. `setup` makes them up. They're stored
   only on the Pi, never in the repo. Phones can reach the page and nothing else on the Pi.
 * **Recording comes first.** The recorder copies a small picture only when an open page asks for
@@ -1352,7 +1354,6 @@ overrides in this order (later wins):
 |---|---|---|
 | `live_view_enabled` | `false` | Let the live view run. Also needs its service. |
 | `live_view_idle_minutes` | `10` | Turn it off, until the Pi restarts, after this long with nobody connected. |
-| `live_view_max_temp_c` | `75` | Turn it off, until the Pi restarts, at this CPU temperature. |
 
 **Loop / logging / misc**
 | Field | Default | Purpose |
