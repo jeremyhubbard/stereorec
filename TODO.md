@@ -20,7 +20,8 @@ Planned work, in order. Each item is evaluated before anything is built.
 - [x] LEDs go off as the last step after stopping with the button (2026-12-22, after a restart).
 - [x] LED fix: after an update, stop with the button without restarting first. The red LED goes off
       (2026-12-22).
-- [ ] Set the drive labels in the Pi's `config.json` (`STEREOBAK` main, `STEREOREC1` backup).
+- [x] Drive labels (2026-12-22): the drives were relabelled instead of changing the Pi's
+      `config.json`. `STEREOREC` is the main drive (fastest), `STEREOBAK` the backup.
 - [ ] Stitching: make a new calibration from the first new-size recording. Calibrations made
       before the size change stitch new recordings wrongly.
 - [x] Stitching: make the script stop when a calibration and a recording have different layouts.
@@ -31,11 +32,26 @@ Planned work, in order. Each item is evaluated before anything is built.
 
 See what the camera sees on a phone, next to the field and without internet.
 
-- [ ] Evaluate: the Pi runs its own Wi-Fi network and a small web page, with a new picture about
-      every 2 seconds.
+- [x] Build it: the Pi runs its own Wi-Fi network and a small web page, with a new picture about
+      every 2 seconds (2026-12-22, tested on the PC only). Setup: "Live view over Wi-Fi" in the README.
+- [ ] Try it on the Pi: the network starts, both passwords work, and it turns off after 10 minutes.
+- [ ] Try it with an iPhone and an Android phone.
+- [ ] Phones can't reach anything else: `ssh` to 10.5.5.1 from the live view network must fail.
+- [ ] Record for 30 minutes with the page open, and 30 without. No gaps, about 30 fps, and compare
+      the logged temperatures. The log also shows the slowest picture copy (should be below 33 ms).
+- [ ] Range from the camera position to where people stand.
 - [ ] Decide after that whether real video is worth it.
 
-Points to settle:
+Decided 2026-12-22:
+
+- The Wi-Fi comes on at power-up and turns off once no phone has been connected for 10 minutes. It
+  stays off until the next restart. Look at this again only if it turns out to be needed.
+- Two passwords, one for the Wi-Fi and one for the page. They are kept on the Pi only, because the
+  repo is public. Phones on this network can reach the page and nothing else on the Pi.
+- Pictures are made only while someone has the page open. The page is a separate, low-priority
+  program, and the live view turns off when the Pi gets too hot.
+
+Background:
 
 - Wi-Fi Direct itself isn't usable from an iPhone's browser. A normal Wi-Fi network made by the Pi
   (a hotspot) works with every phone.
@@ -44,7 +60,6 @@ Points to settle:
 - The network and the page need a password: the videos show children.
 - Wi-Fi costs battery and heat (the Pi already reaches 70 °C). The README describes turning it off,
   so it should only be on when wanted.
-- Range from the camera position to where people stand.
 
 ## 2. App for the live view (only if needed)
 
@@ -78,5 +93,26 @@ These need the ball and the goals found in the video as well as the players.
 - [ ] Goal tracking
 - [ ] Areas where shots are taken
 - [ ] Success rate of shots from each area
-- [ ] Areas where the ball is lost
 - [ ] Expected goals. Needs the shot data above, and a model that suits the age group and field size.
+
+### Winning and losing the ball
+
+Per area of the field (for example own third, middle and attacking third, each split into left,
+center and right), for the team and per player:
+
+- [ ] Areas where we win the ball back
+- [ ] Areas where we lose the ball
+- [ ] Defensive success: of the opponent's attacks that enter an area, how many we stop there, and
+      how many go on to a shot or a goal
+- [ ] How long it takes to win the ball back after losing it
+- [ ] What follows: shots and goals after winning the ball, and against us after losing it
+
+Steps to evaluate:
+
+- Follow the ball. It is small, fast and often hidden, so this is the main risk.
+- Decide who has the ball: the nearest player, for long enough to count as control.
+- Follow the other team too. Which team each player is on is enough, names aren't needed.
+- Account for the teams changing ends at halftime, so that "own third" is always our side.
+- Agree on what counts as winning or losing the ball: tackles, interceptions, loose balls, and balls
+  out of play.
+- Check the results against a few minutes counted by hand.

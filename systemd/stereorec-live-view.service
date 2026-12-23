@@ -1,0 +1,44 @@
+[Unit]
+Description=StereoRec live view (Wi-Fi network and web page)
+After=NetworkManager.service
+Wants=NetworkManager.service
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=exec
+# "+" runs these steps as root. The page itself runs as a throwaway user.
+ExecCondition=+/opt/stereorec/venv/bin/python /opt/stereorec/tools/live_view_network.py enabled
+ExecStartPre=+/opt/stereorec/venv/bin/python /opt/stereorec/tools/live_view_network.py up
+ExecStart=/opt/stereorec/venv/bin/python -m stereorec.live_view
+# Also runs after a crash or a failed start, so the Wi-Fi never stays on by itself.
+ExecStopPost=+/opt/stereorec/venv/bin/python /opt/stereorec/tools/live_view_network.py down
+WorkingDirectory=/opt/stereorec
+Environment=STEREOREC_CONFIG=/opt/stereorec/config.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=page-password:/etc/stereorec-live-view-password
+# Only after a crash. When it exits by itself (nobody connected, or too hot), it stays
+# off until the next restart of the Pi.
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=300
+TimeoutStopSec=90
+
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+RuntimeDirectory=stereorec-live
+RuntimeDirectoryMode=0750
+
+# Recording comes first: this only gets what the recorder leaves over, and is the first
+# to go if memory runs out.
+Nice=19
+CPUWeight=1
+CPUQuota=30%
+MemoryMax=200M
+OOMScoreAdjust=900
+TasksMax=40
+
+[Install]
+WantedBy=multi-user.target

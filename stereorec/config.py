@@ -32,6 +32,7 @@ _POSITIVE_FIELDS = {
     "main_loop_interval_s",
     "log_max_bytes",
     "write_buffer_s",
+    "live_view_idle_minutes",
 }
 _NOT_NEGATIVE_FIELDS = {"min_free_mb", "low_space_warn_mb", "sensor_mode_index", "led_count"}
 _CHOICES = {"video_container": ("ts", "mp4")}
@@ -199,6 +200,13 @@ class Config:
         }
     )
     led_update_color: Tuple[int, int, int] = (0, 60, 60)
+
+    # Live view over Wi-Fi (stereorec/live_view.py). Also needs its own service.
+    live_view_enabled: bool = False
+    # Turned off, until the Pi restarts, once nobody has been connected for this long
+    # or the CPU gets this hot. Recording itself stops at temp_danger_c.
+    live_view_idle_minutes: float = 10.0
+    live_view_max_temp_c: float = 75.0
 
     # Loop / logging / misc
     main_loop_interval_s: float = 0.5

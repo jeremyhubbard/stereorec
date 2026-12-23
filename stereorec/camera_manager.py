@@ -71,6 +71,7 @@ class CameraManager:
         self._frame_lock = threading.Lock()
         self._last_frame_time = 0.0
         self._stall_callback: Optional[Callable[[], None]] = None
+        self._frame_tap: Optional[Callable] = None
         # The sensor's own temperature, or None while it isn't known. Not every camera
         # board passes it on.
         self.sensor_temp_c: Optional[float] = None
@@ -81,6 +82,10 @@ class CameraManager:
 
     def set_stall_callback(self, callback: Callable[[], None]) -> None:
         self._stall_callback = callback
+
+    def set_frame_tap(self, tap: Callable) -> None:
+        """``tap`` gets every frame, on the camera's thread. It must be quick and never raise."""
+        self._frame_tap = tap
 
     def prepare_to_stop(self) -> None:
         """Suppress stall detection once an intentional stop has begun.
@@ -181,6 +186,8 @@ class CameraManager:
         if now >= self._sensor_temp_due:
             self._sensor_temp_due = now + SENSOR_TEMP_INTERVAL_S
             self._read_sensor_temp(request)
+        if self._frame_tap is not None:
+            self._frame_tap(request)
 
     def _read_sensor_temp(self, request) -> None:
         try:

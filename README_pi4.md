@@ -203,6 +203,8 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── recorder.py          # continuous session video writer (multi-file-aware)
 │   ├── audio.py             # USB mic detection + ALSA audio muxed into the recording
 │   ├── thermal_manager.py   # CPU temperature monitor (warning/danger zones)
+│   ├── preview.py           # small pictures for the live view, only on request
+│   ├── live_view.py         # the live view page, a separate program
 │   ├── led_manager.py       # NeoPixel status LEDs (state + thermal indicator)
 │   ├── sd_notify.py         # systemd readiness + watchdog pings
 │   ├── logging_setup.py     # rotating logs (USB + RAM fallback)
@@ -214,6 +216,7 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── update_button_watcher.py  # optional GPIO button -> on-demand update check
 │   ├── log_failure_report.py   # crash diagnostics bundle, see Diagnosing watchdog/crash restarts
 │   ├── check_service_health.py # periodic "is stereorec still running" check, see same section
+│   ├── live_view_network.py    # Wi-Fi network, firewall and passwords for the live view
 │   └── list_usb_drives.py      # lists USB drives + port ids in recording priority order
 ├── systemd/
 │   ├── stereorec.service
@@ -223,6 +226,7 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── stereorec-failure-report@.service  # started on a crash: runs log_failure_report.py
 │   ├── stereorec-health-check.service     # one-shot: runs check_service_health.py
 │   ├── stereorec-health-check.timer       # triggers the above every few minutes
+│   ├── stereorec-live-view.service        # optional: Wi-Fi network and page, see Live view
 │   └── journald-volatile.conf     # keeps the journal in RAM, see Reducing SD-card wear
 ├── tests/                   # run off the Pi, see Testing & fault-injection
 ├── .gitignore
@@ -548,6 +552,8 @@ dtoverlay=disable-wifi
 dtoverlay=disable-bt
 ```
 
+This also rules out the [live view](#live-view-over-wi-fi), which needs the Wi-Fi.
+
 This disables the radios at the hardware/driver level (more thorough than just stopping
 services — it actually powers them down), and needs a reboot to take effect. Confirm with
 `ip link` (no `wlan0`) and `hciconfig` or `bluetoothctl list` (no controller).
@@ -563,6 +569,54 @@ sudo rfkill block bluetooth
 > `stereorec/` uses it — harmless to leave installed alongside `disable-bt` (the package
 > just has nothing to talk to), but it can be dropped from that `apt install` line too if
 > Bluetooth is permanently off.
+
+### Live view over Wi-Fi
+Shows what the camera sees on a phone, without internet: the Pi makes its own Wi-Fi network
+(`StereoRec`) with a page at `http://10.5.5.1`. A new picture appears about every 2 seconds.
+Off by default.
+
+* **When it's on:** from power-up until nobody has been connected for 10 minutes, or the CPU
+  reaches 75 °C. The Wi-Fi then stays off until the Pi restarts.
+* **Two passwords,** one for the Wi-Fi and one for the page. `setup` makes them up. They're stored
+  only on the Pi, never in the repo. Phones can reach the page and nothing else on the Pi.
+* **Recording comes first.** The recorder copies a small picture only when an open page asks for
+  one, and stops doing that if it ever takes too long. The page is a separate low-priority program.
+
+> **While the live view is on, the Pi can't be on another Wi-Fi network,** and it can't be reached
+> over Wi-Fi with SSH. Use the network cable.
+
+**Setup**, over the network cable:
+```bash
+# 1) Remove dtoverlay=disable-wifi from /boot/firmware/config.txt if it's there, then reboot.
+# 2) Packages, and your own country code (the Wi-Fi stays blocked until one is set):
+sudo apt install -y network-manager nftables dnsmasq-base iw qrencode
+sudo raspi-config nonint do_wifi_country US
+# 3) Make the network and passwords. Shows them, with a QR code to join and one to open the page:
+sudo /opt/stereorec/venv/bin/python /opt/stereorec/tools/live_view_network.py setup
+# 4) Put "live_view_enabled": true in /opt/stereorec/config.json, then:
+sudo cp /opt/stereorec/systemd/stereorec-live-view.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable stereorec-live-view.service
+sudo reboot
+```
+To see the passwords again, run the tool with `show`. If you print the QR code for the Wi-Fi, keep
+the page password off the camera.
+
+**On the phone:** join the network, then open the page.
+* **Android** asks whether to stay connected without internet: say yes. If the page doesn't load,
+  turn off mobile data while watching.
+* **iPhone** shows "No Internet Connection" but normally stays connected. It may switch to another
+  network it knows.
+
+**If something's wrong:**
+```bash
+journalctl -b -u stereorec-live-view       # why it didn't start, or why it turned off
+grep -i "live view" stereorec.log          # pictures handed over, and the slowest copy
+```
+
+**Turning it off for good:** set `live_view_enabled` to `false`, run
+`sudo systemctl disable --now stereorec-live-view.service`, and restart. The Wi-Fi stays off;
+`sudo nmcli radio wifi on` turns it back on for other networks.
 
 ### Auto-updating over Ethernet
 > **Assumption this leans on: Ethernet is only ever connected to this device during
@@ -1292,6 +1346,13 @@ overrides in this order (later wins):
 | `led_state_colors` | see `config.py` | `{state_name: (r,g,b)}` — defaults: `BOOTING` blue, `IDLE` green, `RECORDING` red, `RECORDING_BACKUP` raspberry `(60,0,20)`, `RECOVERING` yellow, `ERROR` magenta, `SHUTDOWN` off. `RECORDING_BACKUP` shows while recording on a drive other than the one this session first recorded to, i.e. after a [failover](#backup-drive-failover); it's back to plain red once recording returns to that drive. Overriding this field replaces the whole map, so include `RECORDING_BACKUP` too (if it's missing, backup recording shows plain `RECORDING` red). |
 | `led_thermal_colors` | see `config.py` | `{"normal"/"warning"/"danger": (r,g,b)}` — defaults: off / amber / red. |
 | `led_update_color` | `(0,60,60)` cyan | Pixel 0 color shown by `tools/check_for_update.py` while an update is in progress — see [Auto-updating over Ethernet](#auto-updating-over-ethernet). |
+
+**Live view** (see [Live view over Wi-Fi](#live-view-over-wi-fi))
+| Field | Default | Purpose |
+|---|---|---|
+| `live_view_enabled` | `false` | Let the live view run. Also needs its service. |
+| `live_view_idle_minutes` | `10` | Turn it off, until the Pi restarts, after this long with nobody connected. |
+| `live_view_max_temp_c` | `75` | Turn it off, until the Pi restarts, at this CPU temperature. |
 
 **Loop / logging / misc**
 | Field | Default | Purpose |

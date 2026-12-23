@@ -22,6 +22,7 @@ from stereorec import logging_setup, sd_notify
 from stereorec.camera_manager import CameraManager
 from stereorec.config import Config
 from stereorec.led_manager import LedManager
+from stereorec.preview import PreviewTap
 from stereorec.recorder import CLOCK_CORRECTED, Recorder
 from stereorec.state_manager import StateManager, read_previous
 from stereorec.states import State, transition_allowed
@@ -103,6 +104,10 @@ class RecorderApp:
             read_camera_temp=lambda: self.camera_manager.sensor_temp_c,
         )
         self.led_manager = LedManager(config)
+        self.preview: Optional[PreviewTap] = None
+        if config.live_view_enabled:
+            self.preview = PreviewTap()
+            self.camera_manager.set_frame_tap(self.preview.on_frame)
 
     # -- entry point ---------------------------------------------------
 
@@ -115,6 +120,8 @@ class RecorderApp:
         self._set_state(State.BOOTING)
         self.usb_manager.start()
         self.thermal_manager.start()
+        if self.preview is not None:
+            self.preview.start()
 
         signal.signal(signal.SIGTERM, self._handle_signal)
         signal.signal(signal.SIGINT, self._handle_signal)
@@ -576,6 +583,8 @@ class RecorderApp:
         logger.info("Shutting down")
         self._ensure_stopped()
         self.thermal_manager.stop()
+        if self.preview is not None:
+            self.preview.stop()
         self.recorder.finish_writing(SHUTDOWN_WRITE_S)
         self._recovery_step_done()
         self._set_state(State.SHUTDOWN)

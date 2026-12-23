@@ -17,5 +17,7 @@
   "led_count": 2,
 
   "temp_warning_c": 70.0,
-  "temp_danger_c": 80.0
+  "temp_danger_c": 80.0,
+
+  "live_view_enabled": false
 }
