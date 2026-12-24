@@ -61,6 +61,7 @@ class FakeRecorder:
         self.stops = 0
         self.during_stop = lambda: None
         self.unsaved_mb = 0
+        self.saved = True
         self.progress = None
         self.sessions = 1
 
@@ -510,11 +511,11 @@ class LedTest(unittest.TestCase):
     def test_recording_on_the_backup_never_looks_like_a_normal_recording(self):
         manager, _, _ = self.process("recorder")
         manager.set_state(State.RECORDING, on_backup_drive=True)
-        self.assertEqual(self.shown[0], (60, 0, 5))
+        self.assertEqual(self.shown[0], (60, 0, 1))
         # As in a config.json from before that color existed.
         manager.config.led_state_colors = {"IDLE": (0, 255, 0), "RECORDING": (255, 0, 0)}
         manager.set_state(State.RECORDING, on_backup_drive=True)
-        self.assertEqual(self.shown[0], (255, 0, 20))
+        self.assertEqual(self.shown[0], (255, 0, 5))
         manager.set_state(State.RECORDING)
         self.assertEqual(self.shown[0], (255, 0, 0))
         manager.set_state(State.IDLE, on_backup_drive=True)
@@ -641,6 +642,45 @@ class PulledDriveTest(unittest.TestCase):
         self.assertEqual(self.poll(), {"STEREOREC": "/media/stereorec/2-1"})
         self.assertEqual(len(self.ran), 2)
         self.assertEqual(self.mounted[:3], [("/dev/root", "/"), ("/dev/sdx1", "/srv/other"), ("systemd-1", "/mnt/later")])
+
+    def backup(self, connection):
+        """A drive that StereoRec itself mounts. After dropping out it can have the same name again."""
+        return usb_manager.UsbDrive("/dev/sda1", "sda", "2-2", "ext4", "STEREOBAK", "uuid2", 1, connection)
+
+    def test_a_drive_that_drops_out_for_a_moment_is_used_again(self):
+        works = {"STEREOBAK@2-2:uuid2": "/media/stereorec/2-2"}
+        for noticed_late in (False, True):
+            with self.subTest(noticed_late=noticed_late):
+                self.drives, self.mounted = [self.backup("7")], []
+                self.manager = usb_manager.UsbManager(Config())
+                self.assertEqual(self.poll(), works)
+                if noticed_late:  # the list of drives was made just before it dropped out
+                    with mock.patch.object(self.manager, "_write_probe", return_value=False):
+                        self.assertEqual(self.poll(), {})
+                self.ran.clear()
+                self.drives = [self.backup("8")]
+                self.assertEqual(self.poll(), works)
+                self.assertEqual(sum(command.startswith("mount ") for command in self.ran), 1)
+                self.assertEqual(self.mounted, [("/dev/sda1", "/media/stereorec/2-2")])
+                self.ran.clear()
+                self.assertEqual(self.poll(), works)
+                self.assertEqual(self.ran, [])  # and is then left alone
+
+    def test_a_broken_drive_that_stays_plugged_in_is_not_mounted_again(self):
+        self.drives, self.mounted = [self.backup("7")], []
+        self.poll()
+        with mock.patch.object(self.manager, "_write_probe", return_value=False):
+            self.poll()
+        self.ran.clear()
+        self.assertEqual((self.poll(), self.poll()), ({}, {}))
+        self.assertEqual(self.ran, [])
+
+    def test_connection_number(self):
+        with mock.patch("builtins.open", mock.mock_open(read_data="12\n")) as opened:
+            self.assertEqual(usb_manager._connection("sda"), "12")
+        self.assertEqual(opened.call_args[0][0], "/sys/block/sda/diskseq")
+        with mock.patch("builtins.open", side_effect=FileNotFoundError):
+            self.assertEqual(usb_manager._connection("sda"), "")
 
     def test_left_over_from_before_a_restart(self):
         self.drives = [usb_manager.UsbDrive("/dev/sda1", "sda", "2-1", "ext4", "STEREOREC", "uuid", 1)]

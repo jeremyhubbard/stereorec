@@ -226,6 +226,25 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(len(data), self.output.writer.received)
         self.assertEqual(data, b"".join(b"%08d" % i * 64 for i in range(len(data) // 512)))
 
+    def test_only_saved_once_the_kernel_has_written_it_too(self):
+        syncing, written = threading.Event(), threading.Event()
+        self.addCleanup(written.set)
+
+        def slow_fsync(fd):
+            syncing.set()
+            written.wait(10)
+
+        with mock.patch.object(drive_writer.os, "fsync", slow_fsync):
+            self.start()
+            time.sleep(0.3)
+            self.rec.stop()
+            self.assertTrue(syncing.wait(5))
+            self.assertEqual(self.rec.unsaved_mb, 0)
+            self.assertFalse(self.rec.saved)
+            written.set()
+            self.assertTrue(self.rec.finish_writing(5))
+        self.assertTrue(self.rec.saved)
+
     def test_new_recording_waits_while_the_buffer_is_mostly_full(self):
         self.rec._pool.used = self.rec._pool.limit
         self.assertFalse(self.start())

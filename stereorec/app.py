@@ -313,7 +313,7 @@ class RecorderApp:
             # Right after power-up it isn't known yet whether there's a network: still BOOTING.
             if self._state != State.BOOTING or self._network.seen or not self.config.auto_start:
                 self._set_state(State.IDLE)
-            if paused and self.recorder.unsaved_mb == 0:
+            if paused and self.recorder.saved:
                 recording_pause.confirm(True)
             return
 
@@ -406,7 +406,7 @@ class RecorderApp:
         status = {
             "wanted": self._want_record,
             "recording": self.recorder.is_recording,
-            "saved": not self.recorder.is_recording and self.recorder.unsaved_mb == 0,
+            "saved": not self.recorder.is_recording and self.recorder.saved,
             "problem": self._problem,
             "ended": self._direct_ended,
         }

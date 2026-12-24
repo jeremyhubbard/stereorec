@@ -283,6 +283,16 @@ class CommandTest(SwitchCase):
         self.assertEqual(self.command("stop"), (0, idle, ""))
         self.assertFalse(self.recorder.is_recording)
 
+    def test_stop_waits_until_the_video_is_on_the_drive(self):
+        self.assertEqual(self.command("start")[0], 0)
+        self.recorder.saved = False
+        with mock.patch.object(copy_videos, "_STOP_WAIT_S", 0.5):
+            code, _, said = self.command("stop")
+        self.assertEqual(code, 1)
+        self.assertIn("didn't finish saving", said)
+        self.recorder.saved = True
+        self.assertEqual(self.command("stop")[0], 0)
+
     def test_start_ends_a_forgotten_pause(self):
         recording_pause.request(300)
         self.tick()

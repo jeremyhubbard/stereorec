@@ -214,13 +214,18 @@ enclosures can be compared.
       `config.json` has a list of colors without one for that. It's now raspberry (purple-red) in that case.
 - [x] Pull out the main drive once more (2026-12-23): everything fine. 1:27 on STEREOREC can be played, about
       16 s are missing, and the drive worked again afterwards.
-- [ ] LED color on the backup drive: the first raspberry looked magenta, so it now has much less blue (20
-      instead of 85, with red at 255). Look again: is it different enough from both red and purple (the error color)?
+- [ ] LED color on the backup drive: the first raspberry looked magenta, so it now has much less blue. 20
+      (with red at 255) was still quite magenta, so now 5. Look again: is it different enough from both red and purple (the error color)?
 - [x] A pulled drive loses the newest video, because the kernel holds up to about 30 s back (2026-12-23: 22 s
       of 44 lost, and in the second test all 42 s). Decided: leave it for now. The app's test now records for
       90 s first, so there's always something on the drive to check.
-- [ ] Plugging STEREOREC in makes STEREOBAK disappear for 1 to 2 seconds (twice on 2026-12-23, the voltage
+- [ ] Plugging STEREOREC in makes STEREOBAK disappear for 1 to 2 seconds (each time on 2026-12-23, the voltage
       warning stayed off). Only matters if it happens during a recording on STEREOBAK.
+- [x] Found by the drive test (2026-12-23, 23:20): after such a dropout the camera sometimes didn't use the
+      drive again until it was replugged. It now recognizes each new connection.
+- [x] Found by the same test: "saved" was reported while the end of the video was still being written, so the
+      dropout destroyed the file on STEREOBAK. It now waits until the video is really on the drive.
+- [ ] Run **Pull out a drive...** once more with both fixes.
 - [ ] Lens check: a large live picture with the sharpness of each lens, and whether the enclosure is in
       view.
 - [ ] Recovery test: crash the recorder on purpose, and check that it restarts and goes on recording.

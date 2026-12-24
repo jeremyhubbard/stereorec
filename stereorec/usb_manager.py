@@ -71,6 +71,16 @@ class UsbDrive:
     label: str
     uuid: str
     size: int  # bytes
+    connection: str = ""  # a new number each time a disk appears; "" if unknown
+
+    @property
+    def ident(self) -> "Ident":
+        return (self.device, self.uuid, self.connection)
+
+
+# (device, uuid, connection). A drive that drops out for a moment can come back between two polls
+# with the same name, so only the connection tells that it's not the same broken one any more.
+Ident = Tuple[str, str, str]
 
 
 # -- discovery -------------------------------------------------------------
@@ -120,6 +130,7 @@ def list_usb_drives(config: Config) -> List[UsbDrive]:
                 label=best.get("label") or "",
                 uuid=best.get("uuid") or "",
                 size=int(best.get("size") or 0),
+                connection=_connection(disk["name"]),
             )
         )
     priority = list(config.usb_port_priority)
@@ -151,6 +162,15 @@ def _usb_port(disk: str) -> str:
         return ""
     ports = [part for part in path.split("/") if _PORT_RE.match(part)]
     return ports[-1] if ports else ""
+
+
+def _connection(disk: str) -> str:
+    """The kernel's number for this appearance of a disk. It never uses one twice."""
+    try:
+        with open(f"/sys/block/{disk}/diskseq", "r", encoding="ascii") as fh:
+            return fh.read().strip()
+    except (OSError, ValueError):
+        return ""
 
 
 def _port_sort_key(port: str, priority: Sequence[str]) -> Tuple:
@@ -287,17 +307,17 @@ class UsbManager:
         # its configured label, or drive_key() for any other USB drive.
         self._mounts: Dict[str, str] = {}
         # Mounts this process owns (made, or found under auto_mount_dir):
-        # mountpoint -> (device, uuid). Touched only by the poller thread, and by
+        # mountpoint -> drive. Touched only by the poller thread, and by
         # unmount_owned() after the poller has stopped.
-        self._owned: Dict[str, Tuple[str, str]] = {}
-        # (device, uuid) that failed to mount; not retried until it's unplugged.
-        self._mount_failed: Set[Tuple[str, str]] = set()
-        # Dead mounts that couldn't be unmounted; not tried again.
+        self._owned: Dict[str, Ident] = {}
+        # Drives that failed to mount; not retried until they're unplugged.
+        self._mount_failed: Set[Ident] = set()
+        # Dead mounts (device, mountpoint) that couldn't be unmounted; not tried again.
         self._stuck_mounts: Set[Tuple[str, str]] = set()
         # Background e2fsck runs (see _fsck_gate), shared with the fsck threads.
         self._fsck_lock = threading.Lock()
-        self._fsck_running: Set[Tuple[str, str]] = set()
-        self._fsck_results: Dict[Tuple[str, str], bool] = {}
+        self._fsck_running: Set[Ident] = set()
+        self._fsck_results: Dict[Ident, bool] = {}
         self._fsck_procs: Set[subprocess.Popen] = set()
         # Log-once bookkeeping, poller thread only.
         self._dup_labels_warned: Tuple[str, ...] = ()
@@ -369,7 +389,7 @@ class UsbManager:
             for d in list_usb_drives(self.config)
             if self.config.use_any_usb_drive or d.label in labels
         ]
-        present = {(d.device, d.uuid) for d in drives}
+        present = {d.ident for d in drives}
         self._mount_failed &= present
         with self._fsck_lock:
             for ident in [i for i in self._fsck_results if i not in present]:
@@ -461,7 +481,7 @@ class UsbManager:
             elif before != after:
                 logger.info("USB drive %s remounted at %s (was %s)", key, after, before)
 
-    def _drop_dead_mounts(self, present: Set[Tuple[str, str]]) -> None:
+    def _drop_dead_mounts(self, present: Set[Ident]) -> None:
         """Lazily unmount owned mounts whose drive was unplugged or stopped working.
 
         A pulled drive leaves a dead mount behind, and replugging it doesn't
@@ -509,7 +529,7 @@ class UsbManager:
                 self._stuck_mounts.add((device, mountpoint))
 
     def _ensure_mounted(self, drive: UsbDrive, proc_mounts: List[Tuple[str, str]]) -> Optional[str]:
-        ident = (drive.device, drive.uuid)
+        ident = drive.ident
         existing = _mountpoint_of(drive.device, proc_mounts)
         if existing is not None:
             prefix = self.config.auto_mount_dir.rstrip("/") + "/"
@@ -565,7 +585,7 @@ class UsbManager:
         )
         return mountpoint
 
-    def _fsck_gate(self, drive: UsbDrive, ident: Tuple[str, str]) -> Optional[bool]:
+    def _fsck_gate(self, drive: UsbDrive, ident: Ident) -> Optional[bool]:
         """Decide whether an ext2/3/4 drive may be mounted yet.
 
         True = mount now, False = don't mount (errors it couldn't fix), None =
@@ -602,7 +622,7 @@ class UsbManager:
         ).start()
         return None
 
-    def _fsck_thread(self, drive: UsbDrive, ident: Tuple[str, str]) -> None:
+    def _fsck_thread(self, drive: UsbDrive, ident: Ident) -> None:
         try:
             ok = self._fsck(drive)
         except Exception:

@@ -53,11 +53,11 @@ class PausedRecorderTest(test_recovery.RecorderCase):
         self.app._tick()
         self.assertTrue(self.recorder.is_recording)
         recording_pause.request(60)
-        self.recorder.unsaved_mb = 5
+        self.recorder.saved = False
         self.app._tick()
         self.assertFalse(self.recorder.is_recording)
         self.assertFalse(recording_pause.is_confirmed())  # still writing to the drive
-        self.recorder.unsaved_mb = 0
+        self.recorder.saved = True
         self.app._tick()
         self.assertTrue(recording_pause.is_confirmed())
         self.assertIsNotNone(self.app.session_dir)

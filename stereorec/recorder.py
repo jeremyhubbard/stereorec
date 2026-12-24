@@ -329,10 +329,17 @@ class Recorder:
                     writer.pending // 2**20,
                     writer.path,
                 )
+        return self.saved
+
+    @property
+    def saved(self) -> bool:
+        """Is every finished file really on its drive? It isn't yet once RAM is empty: the kernel
+        still holds the newest video then, until the writer's fsync."""
         return all(writer.done for writer in self._writers)
 
     @property
     def unsaved_mb(self) -> int:
+        """Only what's still in this program's RAM, see saved."""
         return self._pool.used // 2**20
 
     @property
