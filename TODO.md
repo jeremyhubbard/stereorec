@@ -190,9 +190,23 @@ enclosures can be compared.
 - [x] Try the field rehearsal with the real camera (2026-12-23: everything fine, 1:32 recorded).
 - [x] Endurance test: record for a full game, with graphs of temperature, frame rate and how far the
       drive is behind. Built 2026-12-23.
-- [ ] Try the endurance test with the real camera: 20 minutes first, then 2 hours in the enclosure.
-- [ ] Drive test: speed and pauses of both drives, and pull out the main drive to see the backup take
-      over (`tools/hardware_test.py` already measures the speed).
+- [x] Try the endurance test with the real camera for 20 minutes (2026-12-23: 30.0 fps, one file, the
+      drive at most 0.2 s behind, CPU at most 70 °C). The copied video is fine too: no gaps or
+      damage, sound to the end, both lenses.
+- [ ] Endurance test for 2 hours in the enclosure, on the power bank.
+- [ ] Find out what the lens temperature means. It reads 76 to 80, also right after 10 minutes without
+      recording, while a thermal camera shows the lens board below 25 °C (77 °F). Is it Fahrenheit?
+      1. Leave the camera switched off for 30 minutes in a cold, dry place, around 10 °C (50 °F).
+      2. Switch it on there with the network cable connected, and start an endurance test in the app.
+      3. Note the first lens value in the graph and what the thermal camera shows, then click Stop.
+
+      Around 50 to 60: very likely Fahrenheit. Still in the 70s: the value is wrong. Until then the app
+      keeps showing it, but its lens warning says nothing about real heat. The camera software never
+      reports more than 80, so even in Fahrenheit it can't warn about heat: decide then whether to
+      remove it.
+- [x] Drive test: speed and pauses of both drives, and pull out the main drive to see the backup take
+      over. Built 2026-12-23.
+- [ ] Try the drive test with the real camera: first the speed, then pulling out the main drive.
 - [ ] Lens check: a large live picture with the sharpness of each lens, and whether the enclosure is in
       view.
 - [ ] Recovery test: crash the recorder on purpose, and check that it restarts and goes on recording.

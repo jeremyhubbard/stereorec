@@ -16,7 +16,7 @@ from stereorec import recording_pause, recording_switch
 from stereorec.audio import resolve_audio_device
 from stereorec.config import Config
 from stereorec.usb_manager import _mountpoint_of, _proc_mounts, list_usb_drives
-from stereorec.util import is_writable_dir, read_cpu_temp_c, read_throttled_flags
+from stereorec.util import free_space_mb, is_writable_dir, read_cpu_temp_c, read_throttled_flags
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UPDATE_UNIT = "stereorec-update.service"
@@ -29,6 +29,9 @@ _LOG_UNITS = (
 )
 _LOG_SESSIONS = 5
 _LOG_BYTES = 1024 * 1024  # of each log, the newest part
+# The speed test of a drive: this much flat out, then this long at the pace of a recording.
+_SPEED_MB = 128
+_SPEED_S = 30.0
 
 
 class Refused(Exception):
@@ -85,7 +88,10 @@ def ready() -> dict:
         except OSError:
             hours = 0.0
         name = drive.label or os.path.basename(drive.device)
-        drives.append({"name": name, "writable": bool(mount) and is_writable_dir(mount), "hours": hours})
+        drives.append({
+            "name": name, "device": os.path.basename(drive.device),
+            "writable": bool(mount) and is_writable_dir(mount), "hours": hours,
+        })
     report = recording_switch.read_report()
     newer = None  # GitHub can't be reached
     if check_for_update.git_fetch():
@@ -120,6 +126,28 @@ def measure() -> dict:
         "temperature": read_cpu_temp_c(),
         "throttled": read_throttled_flags(),
     }
+
+
+def speed(device: str) -> dict:
+    """How fast a drive is, and how long it pauses, see hardware_test.test_drive. Takes up to a minute."""
+    from tools import hardware_test
+
+    _refuse_while_recording()
+    if recording_pause.is_requested():
+        raise Refused("Videos are being copied, or copying was just broken off. Try again in 5 minutes.")
+    config, mounts = Config.load(), _proc_mounts()
+    # Only a drive that ready shows, so no path from outside is ever used.
+    known = [drive.device for drive in list_usb_drives(config) if os.path.basename(drive.device) == device]
+    mount = _mountpoint_of(known[0], mounts) if known else None
+    if not mount:
+        raise Refused("This drive isn't in the camera any more.")
+    bytes_per_s = (config.bitrate + config.audio_bitrate) / 8 * 1.05
+    try:
+        if free_space_mb(mount) < config.min_free_mb + _SPEED_MB + bytes_per_s * _SPEED_S / 2**20:
+            return {"error": "It's full, so its speed can't be measured"}
+        return hardware_test.test_drive(mount, bytes_per_s, _SPEED_S, _SPEED_MB)
+    except OSError as exc:
+        return {"error": f"Writing to it failed ({exc.strerror or exc})"}
 
 
 def update() -> dict:

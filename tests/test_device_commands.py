@@ -121,7 +121,8 @@ class DeviceTest(unittest.TestCase):
                 self.assertIsNone(self.ask("ready")[1]["newer"])
         self.assertEqual(answer["labels"], ["STEREOREC", "STEREOBAK"])
         self.assertEqual(answer["drives"], [
-            {"name": "STEREOREC", "writable": True, "hours": 10.8}, {"name": "sdb1", "writable": False, "hours": 0.0},
+            {"name": "STEREOREC", "device": "sda1", "writable": True, "hours": 10.8},
+            {"name": "sdb1", "device": "sdb1", "writable": False, "hours": 0.0},
         ])
         self.assertEqual((answer["recorder"], answer["recording"], answer["microphone"]), (True, False, False))
         self.assertEqual(answer["throttled"], "0x50000")
@@ -136,6 +137,33 @@ class DeviceTest(unittest.TestCase):
         self.assertFalse([line for line in self.ran if not line.startswith("vcgencmd")])
         recording_switch.clear_report()
         self.assertIn("doesn't answer", self.ask("measure")[2])
+
+    def test_speed(self):
+        drives = [mock.Mock(device="/dev/sda1", label="STEREOREC"), mock.Mock(device="/dev/sdb1", label="STEREOBAK")]
+        free = [60000]
+        with mock.patch.multiple(
+            device_commands,
+            list_usb_drives=lambda config: drives,
+            _mountpoint_of=lambda device, mounts: self.dir if device == "/dev/sda1" else None,
+            _proc_mounts=lambda: [],
+            free_space_mb=lambda mount: free[0],
+            _SPEED_MB=4, _SPEED_S=0.3,
+        ):
+            code, answer, _ = self.ask("speed", "sda1")
+            self.assertEqual((code, answer["pauses"], answer["needed_mb_per_s"]), (0, [], 1.52))
+            self.assertGreater(answer["top_speed_mb_per_s"], 0)
+            self.assertEqual(os.listdir(self.dir), ["report.json"])  # the test data is gone again
+            for name in ("sdb1", "sdc1", "../sda1", "/dev/sda1"):
+                self.assertIn("isn't in the camera", self.ask("speed", name)[2])
+            with mock.patch("tools.hardware_test.test_drive", side_effect=OSError(5, "Input/output error")):
+                self.assertEqual(self.ask("speed", "sda1")[:2], (0, {"error": "Writing to it failed (Input/output error)"}))
+            free[0] = 1000
+            self.assertIn("full", self.ask("speed", "sda1")[1]["error"])
+            recording_pause.request(60)
+            self.assertIn("being copied", self.ask("speed", "sda1")[2])
+            recording_pause.cancel()
+            recording_switch.report({**IDLE, "wanted": True, "recording": True})
+            self.assertIn("is recording", self.ask("speed", "sda1")[2])
 
     def test_passwords(self):
         self.assertIn("isn't set up", self.ask("passwords")[2])
@@ -162,7 +190,7 @@ class DeviceTest(unittest.TestCase):
         self.assertLess(len(text), 1.1 * device_commands._LOG_BYTES)
 
     def test_nothing_else(self):
-        for words in (["update", "x"], ["systemctl", "stop", "ssh"], ["reboot;", "ls"], ["power"]):
+        for words in (["update", "x"], ["speed"], ["speed", "sda1", "x"], ["systemctl", "stop", "ssh"], ["reboot;", "ls"], ["power"]):
             self.assertEqual(self.ask(*words)[0], 2)
         self.assertEqual(self.ran, [])
 

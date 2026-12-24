@@ -668,11 +668,14 @@ and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
 * **`measure`** tells how the recording is doing right now: frames so far, video waiting for the drive,
   temperatures and power. The app's endurance test asks it every 15 seconds. It reads only what the
   recorder already knows, so it doesn't touch the drives.
+* **`speed`** measures one USB drive for the app's drive test: 128 MB as fast as it can, then 30 seconds
+  at the pace of a recording, to see how long the drive pauses. It deletes its test data again, and
+  refuses while something is recorded or copied.
 * **Other commands:** `info`, `update` (now, instead of waiting for the timer), `restart`, `off`,
   `passwords` (of the live view) and `logs`. While it's recording, `update`, `restart` and `off` refuse.
 * **Deleting needs a copy.** The tool deletes a recording only after comparing every video with the
-  checksum of the computer's copy, and only while nothing is recorded. Everything else it does only
-  reads the drives. The session's small log files stay.
+  checksum of the computer's copy, and only while nothing is recorded. Nothing else it does changes a
+  recording. The session's small log files stay.
 * **The app's SSH key** can run this tool and nothing else. It needs `sudo` without a password, as on a
   standard Raspberry Pi OS; check with `sudo -n true`, which should print nothing.
 

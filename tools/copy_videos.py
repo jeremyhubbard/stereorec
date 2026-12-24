@@ -15,6 +15,7 @@
   info                              version, temperature and free space, as JSON
   ready                             everything that matters before a game, as JSON
   measure                           how the recording is doing right now, as JSON
+  speed DRIVE                       write test data to a drive and delete it again; how fast it was, as JSON
   update                            install the newest version from GitHub now
   restart | off                     restart the Pi, or switch it off
   passwords                         the live view's network and passwords, as JSON
@@ -25,7 +26,7 @@ On a network the start command is the only way to start a recording. Without one
 by itself, see stereorec/recording_switch.py.
 
 Used by the SoccerVideoApp over SSH. Its key may run only this, as "--ssh COMMAND LINE" (see
-authorized_keys on the Pi). Only delete changes anything on the drives. It first compares every video
+authorized_keys on the Pi). Only delete changes a recording on the drives. It first compares every video
 with the checksum of the computer's copy, and then still waits for the computer to say "delete".
 
 The pause ends by itself PAUSE_S after the last sign of life, so a computer that disappears
@@ -34,6 +35,7 @@ halfway can't keep the camera from recording the next game.
 
 from __future__ import annotations
 
+import functools
 import glob
 import hashlib
 import json
@@ -351,9 +353,12 @@ def main(argv: List[str]) -> int:
         "passwords": device_commands.passwords,
         "logs": lambda: device_commands.logs(drive_folders()),
     }
-    if len(argv) == 1 and argv[0] in device:
+    answer = device.get(argv[0]) if len(argv) == 1 else None
+    if len(argv) == 2 and argv[0] == "speed":
+        answer = functools.partial(device_commands.speed, argv[1])
+    if answer:
         try:
-            print(json.dumps(device[argv[0]]()))
+            print(json.dumps(answer()))
             return 0
         except device_commands.Refused as exc:
             print(exc, file=sys.stderr)
