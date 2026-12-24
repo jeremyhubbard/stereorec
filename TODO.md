@@ -206,7 +206,13 @@ enclosures can be compared.
       remove it.
 - [x] Drive test: speed and pauses of both drives, and pull out the main drive to see the backup take
       over. Built 2026-12-23.
-- [ ] Try the drive test with the real camera: first the speed, then pulling out the main drive.
+- [x] Try the drive test with the real camera (2026-12-23): both drives are fast enough (STEREOREC 5 MB/s,
+      STEREOBAK 12, the video needs 1.6), and the camera went on with STEREOBAK about 5 s after the pull.
+- [x] Found by that test: a pulled drive that the desktop had mounted didn't work again after plugging it
+      back in. Fixed. The LED is now white while recording on the backup, instead of purple-red.
+- [ ] Pull out the main drive once more with the fix: it has to work again within a minute.
+- [ ] Find out why STEREOBAK disappeared for 2 seconds at 22:47:01, while STEREOREC was plugged back in.
+      The app's "Save the camera's logs..." now includes the kernel's messages about USB.
 - [ ] Lens check: a large live picture with the sharpness of each lens, and whether the enclosure is in
       view.
 - [ ] Recovery test: crash the recorder on purpose, and check that it restarts and goes on recording.

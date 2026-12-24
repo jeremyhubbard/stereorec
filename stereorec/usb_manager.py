@@ -53,6 +53,7 @@ _EXT_MOUNT_OPTIONS = "noatime,errors=remount-ro"
 # A USB disk with any partition mounted here holds the OS: never use it.
 _SYSTEM_MOUNTPOINTS = ("/", "/boot", "/boot/firmware")
 _PORT_RE = re.compile(r"^\d+-\d+(\.\d+)*$")
+_DISK_RE = re.compile(r"^/dev/sd[a-z]+\d*$")
 _MOUNT_TIMEOUT_S = 30
 # At shutdown, how long a running e2fsck may take to finish, and then how long to
 # wait after asking it to stop. Must fit in the service's TimeoutStopSec.
@@ -291,6 +292,8 @@ class UsbManager:
         self._owned: Dict[str, Tuple[str, str]] = {}
         # (device, uuid) that failed to mount; not retried until it's unplugged.
         self._mount_failed: Set[Tuple[str, str]] = set()
+        # Dead mounts that couldn't be unmounted; not tried again.
+        self._stuck_mounts: Set[Tuple[str, str]] = set()
         # Background e2fsck runs (see _fsck_gate), shared with the fsck threads.
         self._fsck_lock = threading.Lock()
         self._fsck_running: Set[Tuple[str, str]] = set()
@@ -372,6 +375,7 @@ class UsbManager:
             for ident in [i for i in self._fsck_results if i not in present]:
                 del self._fsck_results[ident]  # unplugged before its result was used
         self._drop_dead_mounts(present)
+        self._drop_left_over_mounts()
 
         label_counts = Counter(d.label for d in drives if d.label in labels)
         duplicates = tuple(sorted(lbl for lbl, n in label_counts.items() if n > 1))
@@ -484,6 +488,25 @@ class UsbManager:
             else:
                 self._remove_dir(mountpoint)
             self._owned.pop(mountpoint, None)
+
+    def _drop_left_over_mounts(self) -> None:
+        """The same for mounts that something else made, such as the desktop.
+
+        The desktop doesn't always clean up after a pulled drive. Once the drive is back, its
+        label would still lead to the dead mount, and it would never be used again.
+        """
+        roots = tuple(root.rstrip("/") + "/" for root in self.config.mount_roots)
+        for device, mountpoint in _proc_mounts():
+            if mountpoint in self._owned or not mountpoint.startswith(roots):
+                continue
+            if not _DISK_RE.match(device) or os.path.exists(device):
+                continue
+            if (device, mountpoint) in self._stuck_mounts:
+                continue
+            logger.warning("Cleaning up dead mount %s (%s was unplugged)", mountpoint, device)
+            # Its folder isn't StereoRec's, so that stays.
+            if not self._unmount(mountpoint, lazy=True, remove_dir=False):
+                self._stuck_mounts.add((device, mountpoint))
 
     def _ensure_mounted(self, drive: UsbDrive, proc_mounts: List[Tuple[str, str]]) -> Optional[str]:
         ident = (drive.device, drive.uuid)
@@ -652,7 +675,7 @@ class UsbManager:
         )
         return True
 
-    def _unmount(self, mountpoint: str, lazy: bool) -> bool:
+    def _unmount(self, mountpoint: str, lazy: bool, remove_dir: bool = True) -> bool:
         cmd = ["umount", "-l", mountpoint] if lazy else ["umount", mountpoint]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=_MOUNT_TIMEOUT_S)
@@ -663,7 +686,8 @@ class UsbManager:
             logger.warning("umount %s failed: %s", mountpoint, result.stderr.strip())
             return False
         logger.info("Unmounted %s", mountpoint)
-        self._remove_dir(mountpoint)
+        if remove_dir:
+            self._remove_dir(mountpoint)
         return True
 
     @staticmethod

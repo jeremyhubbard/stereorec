@@ -219,9 +219,11 @@ def _tail(path: str) -> str:
 
 
 def logs(folders: Dict[str, str]) -> dict:
-    """The system's log since power-up, and the recorder's own logs of the last sessions."""
+    """The system's and the kernel's log since power-up, and the recorder's own logs of the last sessions."""
     units: List[str] = [word for unit in _LOG_UNITS for word in ("-u", unit)]
     parts = [("System log since power-up", _run("journalctl", "-b", "--no-pager", "-n", "20000", *units, timeout=60).stdout)]
+    # USB drives that come and go only show up here.
+    parts.append(("Kernel log since power-up", _run("journalctl", "-b", "-k", "--no-pager", "-n", "5000", timeout=60).stdout))
     found = [path for folder in folders.values() for path in glob.glob(os.path.join(folder, "*", "logs", "stereorec.log"))]
     found.sort(key=lambda path: path.split(os.sep)[-3], reverse=True)
     parts += [(path, _tail(path)) for path in found[:_LOG_SESSIONS]]

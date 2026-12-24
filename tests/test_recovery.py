@@ -575,6 +575,71 @@ class FsckShutdownTest(unittest.TestCase):
         popen.assert_not_called()
 
 
+class PulledDriveTest(unittest.TestCase):
+    """A drive that the desktop mounted is pulled out and plugged in again, as on 2026-12-23."""
+
+    DEAD = ("/dev/sdb1", "/media/pi/STEREOREC")
+
+    def setUp(self):
+        self.drives = [usb_manager.UsbDrive("/dev/sdb1", "sdb", "2-1", "ext4", "STEREOREC", "uuid", 1)]
+        self.mounted = [("/dev/root", "/"), ("/dev/sdx1", "/srv/other"), ("systemd-1", "/mnt/later"), self.DEAD]
+        self.ran, self.umount_works = [], True
+        self.manager = usb_manager.UsbManager(Config())
+        points = lambda: [mountpoint for _, mountpoint in self.mounted]  # noqa: E731
+        devices = lambda: [drive.device for drive in self.drives]  # noqa: E731
+        alive = lambda mountpoint: any(d in devices() and m == mountpoint for d, m in self.mounted)  # noqa: E731
+        for patch in (
+            mock.patch.multiple(
+                usb_manager,
+                list_usb_drives=lambda config: list(self.drives), _proc_mounts=lambda: list(self.mounted),
+                ensure_dir=lambda path: None, is_writable_dir=lambda path, name: alive(path), _has_fs_errors=lambda device: False,
+            ),
+            mock.patch.object(usb_manager.os.path, "exists", lambda path: path in devices()),
+            mock.patch.object(usb_manager.os.path, "ismount", lambda path: path.replace("\\", "/") in points()),
+            mock.patch.object(usb_manager.os.path, "realpath", lambda path: path),
+            mock.patch.object(usb_manager.os, "listdir", lambda path: ["pi"] if path == "/media" else []),
+            mock.patch.object(usb_manager.os.path, "join", lambda *parts: "/".join(parts)),
+            mock.patch.object(usb_manager.os, "rmdir", lambda path: self.ran.append(f"rmdir {path}")),
+            mock.patch.object(usb_manager.subprocess, "run", self.run_command),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_command(self, command, **options):
+        self.ran.append(" ".join(command))
+        if command[0] == "mount":
+            self.mounted.append((command[-2], command[-1]))
+        elif self.umount_works:
+            self.mounted = [entry for entry in self.mounted if entry[1] != command[-1]]
+        return mock.Mock(returncode=0 if command[0] == "mount" or self.umount_works else 32, stderr="busy")
+
+    def poll(self):
+        self.manager._poll_once()
+        return self.manager.mounts()
+
+    def test_it_works_again_after_plugging_it_back_in(self):
+        self.assertEqual(self.poll(), {"STEREOREC": "/media/pi/STEREOREC"})
+        self.assertEqual(self.ran, [])
+        self.drives = []
+        self.assertEqual(self.poll(), {})
+        self.assertEqual(self.ran, ["umount -l /media/pi/STEREOREC"])
+        self.drives = [usb_manager.UsbDrive("/dev/sda1", "sda", "2-1", "ext4", "STEREOREC", "uuid", 1)]
+        self.assertEqual(self.poll(), {"STEREOREC": "/media/stereorec/2-1"})
+        self.assertEqual(self.poll(), {"STEREOREC": "/media/stereorec/2-1"})
+        self.assertEqual(len(self.ran), 2)
+        self.assertEqual(self.mounted[:3], [("/dev/root", "/"), ("/dev/sdx1", "/srv/other"), ("systemd-1", "/mnt/later")])
+
+    def test_left_over_from_before_a_restart(self):
+        self.drives = [usb_manager.UsbDrive("/dev/sda1", "sda", "2-1", "ext4", "STEREOREC", "uuid", 1)]
+        self.assertEqual(self.poll(), {"STEREOREC": "/media/stereorec/2-1"})
+
+    def test_a_dead_mount_that_stays_is_tried_once(self):
+        self.drives, self.umount_works = [], False
+        self.poll()
+        self.poll()
+        self.assertEqual(self.ran, ["umount -l /media/pi/STEREOREC"])
+
+
 class LabelLookupTest(unittest.TestCase):
     def test_label_and_mountpoint_with_spaces(self):
         links = {"/dev/disk/by-label/MY\\x20USB": "/dev/sda1"}
