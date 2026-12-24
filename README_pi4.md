@@ -219,7 +219,7 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── update_button_watcher.py  # optional GPIO button -> on-demand update check
 │   ├── log_failure_report.py   # crash diagnostics bundle, see Diagnosing watchdog/crash restarts
 │   ├── check_service_health.py # periodic "is stereorec still running" check, see same section
-│   ├── copy_videos.py          # answers the desktop app: start, stop, copy recordings
+│   ├── copy_videos.py          # answers the desktop app: start, stop, copy, delete
 │   ├── live_view_network.py    # Wi-Fi network, firewall and passwords for the live view
 │   └── list_usb_drives.py      # lists USB drives + port ids in recording priority order
 ├── systemd/
@@ -657,9 +657,11 @@ and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
   one needs a start command, or no network: then it starts by itself once copying is done, or 5
   minutes after the computer was last heard from.
 * **Updates wait** until copying is done, because an update restarts the recorder.
-* **The tool only reads the drives.** It can't change or delete recordings. The app's SSH key can run this tool
-  and nothing else. The key needs `sudo` without a password, as on a standard Raspberry Pi OS; check
-  with `sudo -n true`, which should print nothing.
+* **Deleting needs a copy.** The tool deletes a recording only after comparing every video with the
+  checksum of the computer's copy, and only while nothing is recorded. Everything else it does only
+  reads the drives. The session's small log files stay.
+* **The app's SSH key** can run this tool and nothing else. It needs `sudo` without a password, as on a
+  standard Raspberry Pi OS; check with `sudo -n true`, which should print nothing.
 
 ### Auto-updating over Ethernet
 > **Assumption this leans on: Ethernet is only ever connected to this device during

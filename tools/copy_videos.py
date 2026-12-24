@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What a computer can ask the camera: start or stop recording, and copy the videos. Run as root.
+"""What a computer can ask the camera: start or stop recording, copy and delete videos. Run as root.
 
   start                             start recording, wait until it runs
   stop                              stop recording, wait until everything is on the drives
@@ -8,12 +8,15 @@
   resume                            end the pause; recording stays off until the start command
   list                              the recordings on all drives, as JSON
   send DRIVE SESSION FILE OFFSET    one video file from OFFSET on, then its SHA-256 on stderr
+  delete SESSION DRIVE FILE SHA-256 [DRIVE FILE SHA-256 ...]
+                                    delete videos, if the computer's copies are the same
 
 On a network the start command is the only way to start a recording. Without one the camera records
 by itself, see stereorec/recording_switch.py.
 
 Used by the SoccerVideoApp over SSH. Its key may run only this, as "--ssh COMMAND LINE" (see
-authorized_keys on the Pi). Only reads the drives: nothing here can change or delete a recording.
+authorized_keys on the Pi). Only delete changes anything on the drives. It first compares every video
+with the checksum of the computer's copy, and then still waits for the computer to say "delete".
 
 The pause ends by itself PAUSE_S after the last sign of life, so a computer that disappears
 halfway can't keep the camera from recording the next game.
@@ -27,14 +30,14 @@ import os
 import shlex
 import sys
 import time
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, Iterator, List, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from stereorec import recording_pause, recording_switch  # noqa: E402
 from stereorec.config import Config  # noqa: E402
 from stereorec.usb_manager import _mountpoint_of, _proc_mounts, list_usb_drives  # noqa: E402
-from stereorec.util import SESSION_ROOT_NAME  # noqa: E402
+from stereorec.util import SESSION_ROOT_NAME, _fsync_dir  # noqa: E402
 
 PAUSE_S = 300.0
 _RENEW_S = 30.0
@@ -43,6 +46,7 @@ _START_WAIT_S = 45.0
 _STOP_WAIT_S = 90.0
 _SETTLE_S = 5.0
 _CHUNK = 1024 * 1024
+_PROGRESS_BYTES = 32 * _CHUNK
 _VIDEO_TYPES = (".ts", ".mp4")
 
 
@@ -150,6 +154,17 @@ def resume() -> int:
     return 0
 
 
+def _read(path: str) -> Iterator[bytes]:
+    """The content of a video. Keeps the pause going meanwhile."""
+    renewed = float("-inf")
+    with open(path, "rb", buffering=0) as fh:
+        while chunk := fh.read(_CHUNK):
+            if time.monotonic() - renewed > _RENEW_S:
+                renewed = time.monotonic()
+                recording_pause.request(PAUSE_S)
+            yield chunk
+
+
 def send(drive: str, session: str, name: str, offset: int, folders: Dict[str, str]) -> int:
     # Only what list shows can be sent, so no path from outside is ever used.
     known = any(
@@ -159,19 +174,57 @@ def send(drive: str, session: str, name: str, offset: int, folders: Dict[str, st
     if not known or offset < 0:
         print("This video isn't on the drives.", file=sys.stderr)
         return 1
-    digest, place, renewed = hashlib.sha256(), 0, float("-inf")
+    digest, place = hashlib.sha256(), 0
     out = sys.stdout.buffer
-    with open(os.path.join(folders[drive], session, name), "rb", buffering=0) as fh:
-        while chunk := fh.read(_CHUNK):
-            if time.monotonic() - renewed > _RENEW_S:
-                renewed = time.monotonic()
-                recording_pause.request(PAUSE_S)
-            digest.update(chunk)
-            if place + len(chunk) > offset:
-                out.write(chunk[max(0, offset - place) :])
-            place += len(chunk)
+    for chunk in _read(os.path.join(folders[drive], session, name)):
+        digest.update(chunk)
+        if place + len(chunk) > offset:
+            out.write(chunk[max(0, offset - place) :])
+        place += len(chunk)
     out.flush()
     print(f"sha256 {digest.hexdigest()}", file=sys.stderr)
+    return 0
+
+
+def delete(session: str, videos: List[Tuple[str, str, str]], folders: Dict[str, str]) -> int:
+    """Delete these (drive, file, checksum) of one session: all of them, or none if anything is off."""
+
+    def refuse(why: str) -> int:
+        print(f"{why} Nothing was deleted.", file=sys.stderr)
+        return 1
+
+    # As in send: only what list shows, so no path from outside is ever used.
+    known = {(r["drive"], f["name"]) for r in recordings(folders) if r["session"] == session for f in r["files"]}
+    if not known.issuperset((drive, name) for drive, name, _ in videos):
+        return refuse("This video isn't on the drives.")
+    if not recording_pause.is_confirmed():
+        return refuse("The camera may still be recording.")
+    paths, done = [], 0
+    for drive, name, checksum in videos:
+        path, digest = os.path.join(folders[drive], session, name), hashlib.sha256()
+        for chunk in _read(path):
+            digest.update(chunk)
+            done += len(chunk)
+            if done % _PROGRESS_BYTES < len(chunk):
+                print(f"checked {done}", flush=True)  # also ends this if the computer is gone
+        if digest.hexdigest() != checksum:
+            return refuse(f"{name} on the camera isn't the same as the copy on the computer.")
+        paths.append(path)
+    print("ready", flush=True)
+    if sys.stdin.readline().strip() != "delete":  # the computer is gone, or the user pressed Stop
+        return refuse("Stopped.")
+    if not recording_pause.is_confirmed():
+        return refuse("The camera may be recording again.")
+    # The session's folder stays, with its small logs. Without videos it isn't listed any more.
+    for path in paths:
+        try:
+            os.unlink(path)
+        except OSError as exc:
+            print(f"Could not delete {os.path.basename(path)}: {exc.strerror}", file=sys.stderr)
+            return 1
+    for folder in {os.path.dirname(path) for path in paths}:
+        _fsync_dir(folder)
+    print("deleted", flush=True)
     return 0
 
 
@@ -189,6 +242,8 @@ def main(argv: List[str]) -> int:
         return 0
     if len(argv) == 5 and argv[0] == "send" and argv[4].isdecimal():
         return send(argv[1], argv[2], argv[3], int(argv[4]), drive_folders())
+    if len(argv) >= 5 and argv[0] == "delete" and len(argv) % 3 == 2:
+        return delete(argv[1], list(zip(argv[2::3], argv[3::3], argv[4::3])), drive_folders())
     print(__doc__, file=sys.stderr)
     return 2
 

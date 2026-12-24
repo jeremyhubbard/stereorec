@@ -137,16 +137,19 @@ Proposed:
 - [x] Keep ext4 (2026-12-23). Windows can read exFAT directly, but it was tried and several drives
       got corrupted even in short tests. The recorder's automatic check and repair is for ext4 only.
 - [ ] Test both ways with a full game.
+- [ ] Delete games from the camera with the app (built 2026-12-23, tested on the PC only). Only after
+      asking, and only if the camera finds that the copy on the computer is exactly the same.
 
 Points to settle:
 
 - The Pi started recording at power-up, so also at home. Decided 2026-12-23: on a network (with or
   without internet) it records only when told to by the app, and connecting stops a recording that
   started by itself. Without a network it records by itself. Built, tested on the PC only. Try on the Pi:
-  - [ ] Cable plugged in, power up: the LED turns green and nothing is recorded.
-  - [ ] Start and stop from the app. The LED turns red, then green.
-  - [ ] No cable, live view on, power up: it records by itself.
-  - [ ] Plug in the cable during that: it stops after about 5 seconds, and the video plays to the end.
+  - [x] Cable plugged in, power up: nothing is recorded (2026-12-23).
+  - [x] Start and stop from the app (2026-12-23, about 20 seconds in a folder of its own).
+  - [x] No cable, power up: it records by itself (2026-12-23, 59 s, 30 fps, complete).
+  - [ ] The same for longer, with the live view open on a phone.
+  - [x] Plug in the cable during that: it stops by itself, and the video is complete (2026-12-23, 32 s).
 - After a drive change, one game is split over both drives. The copy should put it back together.
 - Check every copy before anything may be deleted from a drive, and never delete without asking.
 - The videos show children: a password is needed, and nothing may be reachable from the live view's

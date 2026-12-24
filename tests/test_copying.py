@@ -89,11 +89,12 @@ class SendTest(unittest.TestCase, PauseCase):
         with open(path, "wb") as fh:
             fh.write(content)
 
-    def run_tool(self, line):
+    def run_tool(self, line, answer=""):
         out, err = io.BytesIO(), io.StringIO()
-        with mock.patch.object(copy_videos, "drive_folders", return_value={"sda1": self.root}), mock.patch.object(
+        folders = {"sda1": self.root, "sdb1": self.root2} if hasattr(self, "root2") else {"sda1": self.root}
+        with mock.patch.object(copy_videos, "drive_folders", return_value=folders), mock.patch.object(
             copy_videos.sys, "stdout", io.TextIOWrapper(out, write_through=True)
-        ), contextlib.redirect_stderr(err):
+        ), mock.patch.object(copy_videos.sys, "stdin", io.StringIO(answer)), contextlib.redirect_stderr(err):
             code = copy_videos.main(["--ssh", line])
             copy_videos.sys.stdout.detach()
         return code, out.getvalue(), err.getvalue()
@@ -129,6 +130,84 @@ class SendTest(unittest.TestCase, PauseCase):
             code, out, _ = self.run_tool(line)
             self.assertNotEqual(code, 0, line)
             self.assertEqual(out, b"", line)
+
+    # -- deleting
+
+    def second_drive(self):
+        """The game goes on on the other drive, and the recorder has stopped."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root2 = tmp.name
+        self.rest = os.path.join(tmp.name, "game", "video_3.ts")
+        for name, content in (("video_3.ts", b"rest"), ("state.json", b"{}")):
+            os.makedirs(os.path.dirname(self.rest), exist_ok=True)
+            with open(os.path.join(os.path.dirname(self.rest), name), "wb") as fh:
+                fh.write(content)
+        recording_pause.request(60)
+        recording_pause.confirm(True)
+        patch = mock.patch.object(copy_videos, "_fsync_dir")  # not possible on Windows
+        self.fsync = patch.start()
+        self.addCleanup(patch.stop)
+
+    def delete_line(self, first=None, rest=None):
+        first = first or hashlib.sha256(self.content).hexdigest()
+        rest = rest or hashlib.sha256(b"rest").hexdigest()
+        return f"delete game sda1 video.ts {first} sdb1 video_3.ts {rest}"
+
+    def all_there(self):
+        return os.path.exists(os.path.join(self.root, "game", "video.ts")) and os.path.exists(self.rest)
+
+    def test_delete_a_game_on_two_drives(self):
+        self.second_drive()
+        code, out, err = self.run_tool(self.delete_line(), "delete\n")
+        self.assertEqual((code, err, out.decode().split()[-2:]), (0, "", ["ready", "deleted"]))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "game"))), ["notes.txt", "state.json", "video_2.ts"])
+        self.assertEqual(os.listdir(os.path.dirname(self.rest)), ["state.json"])
+        self.assertEqual(sorted(os.listdir(self.root)), ["game", "logs", "secret.ts"])
+        self.assertEqual(self.fsync.call_count, 2)
+
+    def test_nothing_is_deleted_unless_everything_is_right(self):
+        self.second_drive()
+        other = "0" * 64
+        for line, answer in (
+            (self.delete_line(rest=other), "delete\n"),  # only the last one differs
+            (self.delete_line(first=other), "delete\n"),
+            (self.delete_line(), ""),  # the computer is gone
+            (self.delete_line(), "\n"),
+            (self.delete_line().replace("video_3.ts", "video_4.ts"), "delete\n"),
+            (self.delete_line().replace("video.ts", "../secret.ts"), "delete\n"),
+            (self.delete_line().replace("delete game", "delete .."), "delete\n"),
+            (self.delete_line().replace("sda1", "sdc1"), "delete\n"),
+            (f"delete game sda1 notes.txt {hashlib.sha256(b'private').hexdigest()}", "delete\n"),
+            (f"delete logs sda1 video.ts {hashlib.sha256(b'not a session').hexdigest()}", "delete\n"),
+            ("delete game", "delete\n"),
+            ("delete game sda1 video.ts", "delete\n"),
+        ):
+            code, out, _ = self.run_tool(line, answer)
+            self.assertNotEqual(code, 0, line)
+            self.assertNotIn(b"deleted", out)
+            self.assertTrue(self.all_there(), line)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "secret.ts")))
+        self.assertTrue(os.path.exists(os.path.join(self.root, "logs", "video.ts")))
+
+    def test_nothing_is_deleted_while_recording(self):
+        self.second_drive()
+        recording_pause.confirm(False)
+        code, _, err = self.run_tool(self.delete_line(), "delete\n")
+        self.assertEqual(code, 1)
+        self.assertIn("recording", err)
+        recording_pause.confirm(True)
+
+        class Late:  # the pause ends while the computer is still thinking
+            def readline(self):
+                recording_pause.cancel()
+                return "delete\n"
+
+        with mock.patch.object(copy_videos, "drive_folders", return_value={"sda1": self.root, "sdb1": self.root2}), mock.patch.object(
+            copy_videos.sys, "stdin", Late()
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(copy_videos.main(["--ssh", self.delete_line()]), 1)
+        self.assertTrue(self.all_there())
 
     def test_pause_gives_up_if_the_recorder_does_not_answer(self):
         with mock.patch.object(copy_videos, "_PAUSE_WAIT_S", 0):
