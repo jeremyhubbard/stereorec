@@ -659,8 +659,8 @@ and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
   minutes after the computer was last heard from.
 * **Updates wait** until copying is done, because an update restarts the recorder.
 * **Straight to the computer:** for testing, a recording can go to the app instead of the drives. No
-  drive is needed. If anything goes wrong, or the computer or the network disappears, it just stops
-  and the computer keeps what it has. After a dropped network the recorder stays off, and doesn't
+  drive is needed. If anything goes wrong, or the computer or the network disappears for 20 seconds, it
+  just stops and the computer keeps what it has. After a dropped network the recorder stays off, and doesn't
   start by itself, until it has seen a network again or the Pi restarts.
 * **`ready`** answers whether everything is fine for a game: drives, microphone, power, temperature,
   software. It only looks, apart from a tiny file per drive to see if it can be written to, which it

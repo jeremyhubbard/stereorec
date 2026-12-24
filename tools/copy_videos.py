@@ -57,6 +57,9 @@ _PAUSE_WAIT_S = 90.0
 _START_WAIT_S = 45.0
 _STOP_WAIT_S = 90.0
 _SETTLE_S = 5.0
+# While recording straight to a computer: gone if it accepts nothing for this long. The app itself
+# gives up after 20 to 30 seconds without a sign of life.
+_COMPUTER_GONE_S = 20.0
 _CHUNK = 1024 * 1024
 _PROGRESS_BYTES = 32 * _CHUNK
 _VIDEO_TYPES = (".ts", ".mp4")
@@ -180,7 +183,8 @@ def direct(seconds: int) -> int:
 
 def _pass_on(pipe: int, path: str, seconds: int) -> int:
     """Send what the recorder writes into the pipe to the computer, until the end of the recording."""
-    out, received, ends = sys.stdout.buffer, 0, float("inf")
+    out, received, ends = sys.stdout.fileno(), 0, float("inf")
+    os.set_blocking(out, False)  # or a write would wait for a computer that's gone, for up to 20 minutes
     deadline = time.monotonic() + _START_WAIT_S
     poller = select.poll()
     poller.register(pipe, select.POLLIN)
@@ -193,13 +197,26 @@ def _pass_on(pipe: int, path: str, seconds: int) -> int:
             if not received and seconds:
                 ends = time.monotonic() + seconds
             received += len(data)
-            out.write(data)
-            out.flush()
+            _write(out, data)
         elif not received and (recording_switch.direct_pipe() != path or time.monotonic() > deadline):
             return 0
         if time.monotonic() > ends:
             ends = float("inf")
             recording_switch.turn_off()  # and then the last seconds still come
+
+
+def _write(out: int, data: bytes) -> None:
+    """BrokenPipeError if the computer is gone: at once if it said so, or because it accepts nothing."""
+    poller = select.poll()
+    poller.register(out, select.POLLOUT)
+    left = memoryview(data)
+    while left:
+        if not poller.poll(_COMPUTER_GONE_S * 1000):
+            raise BrokenPipeError("the computer doesn't accept anything any more")
+        try:
+            left = left[os.write(out, left) :]
+        except BlockingIOError:
+            pass
 
 
 def stop() -> int:

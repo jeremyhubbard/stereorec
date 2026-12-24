@@ -166,10 +166,14 @@ app saves it. Nothing is written to the USB drives, and none has to be plugged i
       network disappears, it just stops, and doesn't go on to the drives (decided 2026-12-23).
 - [x] App: "Record to this computer...", with a length or until Stop. Saved in a separate "Tests"
       folder, so tests don't mix with games, but can still be stitched.
-- [ ] Try it on the Pi: 5 minutes, then check length, frame rate and sound. Pull the cable during another.
+- [x] Try it on the Pi for 5 minutes (2026-12-23: 5:01, 30.0 fps, no gaps or damage, sound to the end).
+- [x] Pull the cable during another (2026-12-23, twice): it stopped, and what arrived is complete. The
+      camera needed 67 seconds to stop, now 20.
+- [ ] Pull the cable once more with that change: the LED should turn green within about 30 seconds.
 
 It tests the lenses, picture, sound, frame rate and heat. It doesn't test the USB drives: that still
-needs a normal recording. The camera can hold about 90 seconds of video during a network hiccup.
+needs a normal recording. A network hiccup of up to 20 seconds costs nothing: the
+camera holds the video that long.
 
 ## 7. Tests section in the desktop app
 
@@ -179,9 +183,10 @@ enclosures can be compared.
 - [x] Check a recording: length, frame rate, gaps, damaged pictures, sound, both lenses.
 - [x] Ready for the game?: drives, space, microphone, power, temperature, software, and a short test
       recording of both lenses and the sound. Built 2026-12-23.
-- [ ] Try "Ready for the game?" on the real camera.
-- [ ] Field rehearsal: the app says when to unplug the cable, switch on, wait and plug in again, then
-      checks the recording that the camera made by itself.
+- [x] Try "Ready for the game?" on the real camera (2026-12-23: everything fine).
+- [x] Field rehearsal: the app says when to unplug the cable, switch on, wait and plug in again, then
+      checks the recording that the camera made by itself. Built 2026-12-23.
+- [x] Try the field rehearsal with the real camera (2026-12-23: everything fine, 1:32 recorded).
 - [ ] Endurance test: record for a full game, with graphs of temperature, frame rate and how far the
       drive is behind.
 - [ ] Drive test: speed and pauses of both drives, and pull out the main drive to see the backup take

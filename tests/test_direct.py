@@ -284,6 +284,39 @@ class PipeTest(DirectCase):
         self.finish()
         self.assertEqual(self.result[0][0], 1)
 
+    def test_network_cable_pulled(self):
+        """The connection just goes quiet: nobody says it's over, and nobody reads any more."""
+        pool = recorder.BufferPool(50_000_000)
+        with mock.patch.object(copy_videos, "_COMPUTER_GONE_S", 1.0), mock.patch.object(
+            recorder.BufferPool, "for_config", lambda config: pool
+        ):
+            computer = self.begin(0)
+            self.addCleanup(computer.close)
+            self.tick_until(lambda: self.recorder.is_recording)
+            computer.read(1000)
+            began = time.monotonic()
+            self.tick_until(lambda: pool.used > 100_000)
+            self.finish()
+        self.assertGreater(time.monotonic() - began, 0.9)
+        self.assertEqual(self.result[0][0], 1)
+        self.tick_until(lambda: pool.used == 0, 2)  # what couldn't be sent takes no memory
+
+    def test_slow_computer_is_not_gone(self):
+        with mock.patch.object(copy_videos, "_COMPUTER_GONE_S", 0.5), self.begin(2) as computer:
+            got = []
+
+            def read():
+                while data := computer.read(65536):
+                    got.append(data)
+                    time.sleep(0.05)  # slower than the camera
+
+            thread = threading.Thread(target=read)
+            thread.start()
+            self.finish()
+            thread.join(10)
+        self.assertEqual(self.result, [(0, "")])
+        self.assertEqual(b"".join(got), self.camera.sent)
+
     def test_tool_that_is_killed(self):
         path = os.path.join(self.run_dir, "direct-1")
         os.mkfifo(path)
