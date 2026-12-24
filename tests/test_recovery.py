@@ -70,6 +70,11 @@ class FakeRecorder:
         self.started_in.append(session_dir)
         return True
 
+    def start_direct(self, pipe):
+        self.is_recording = True
+        self.started_in.append(pipe)
+        return True
+
     def stop(self, state_manager=None):
         self.is_recording = False
         self.stops += 1

@@ -163,6 +163,12 @@ class DriveWriter:
         self._pool.used -= size
         self._pool.changed.notify_all()
 
+    def _open(self) -> BinaryIO:
+        return open(self.path, "wb", buffering=0)
+
+    def _sync(self, fh: BinaryIO) -> None:
+        os.fsync(fh.fileno())
+
     def _write_loop(self) -> None:
         # No fsync while recording: on a slow drive that causes the very pauses
         # this buffer is for. The kernel writes data out within about 30 s anyway.
@@ -170,7 +176,7 @@ class DriveWriter:
             data = self._next_chunk()
             if data is None:
                 return  # recording never got going: don't leave an empty file behind
-            with open(self.path, "wb", buffering=0) as fh:
+            with self._open() as fh:
                 while data is not None:
                     view = memoryview(data)
                     try:
@@ -180,7 +186,7 @@ class DriveWriter:
                         with self._pool.changed:
                             self._release(len(data))
                     data = self._next_chunk()
-                os.fsync(fh.fileno())
+                self._sync(fh)
         except OSError as exc:
             logger.error("Writing %s failed: %s", self.path, exc)
             with self._pool.changed:
@@ -189,3 +195,16 @@ class DriveWriter:
                 self._release(self.pending)
         finally:
             self._done.set()
+
+
+class ComputerWriter(DriveWriter):
+    """Hands the video to tools/copy_videos.py instead, which sends it to a computer. ``path`` is a
+    named pipe. Fails at once if nobody is reading it any more."""
+
+    def _open(self) -> BinaryIO:
+        fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)  # without this, it would wait for a reader
+        os.set_blocking(fd, True)
+        return os.fdopen(fd, "wb", buffering=0)
+
+    def _sync(self, fh: BinaryIO) -> None:
+        pass

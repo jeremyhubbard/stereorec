@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
+from typing import Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -133,17 +134,22 @@ def setup() -> int:
     return show()
 
 
-def show() -> int:
+def passwords() -> Tuple[str, str, str]:
+    """Name of the Wi-Fi network, its password, and the page's password."""
     network = configparser.ConfigParser(interpolation=None)
+    with open(NETWORK_FILE, encoding="utf-8") as fh:
+        network.read_file(fh)
+    with open(PASSWORD_FILE, encoding="utf-8") as fh:
+        page_password = fh.read().strip()
+    return network["wifi"]["ssid"], network["wifi-security"]["psk"], page_password
+
+
+def show() -> int:
     try:
-        with open(NETWORK_FILE, encoding="utf-8") as fh:
-            network.read_file(fh)
-        with open(PASSWORD_FILE, encoding="utf-8") as fh:
-            page_password = fh.read().strip()
+        ssid, password, page_password = passwords()
     except OSError as exc:
         print(f"{exc}. Run setup first, as root.", file=sys.stderr)
         return 1
-    ssid, password = network["wifi"]["ssid"], network["wifi-security"]["psk"]
     print(f"Wi-Fi network:  {ssid}")
     print(f"Wi-Fi password: {password}")
     print(f"Page:           http://{ADDRESS}")

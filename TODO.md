@@ -160,13 +160,13 @@ Points to settle:
 ## 6. Test recordings straight to the computer
 
 For testing only: the camera sends the video over the network cable while recording, and the desktop
-app saves it. Nothing is written to the USB drives, and none has to be plugged in. First finish
-testing item 5, because this uses the same connection and start command.
+app saves it. Nothing is written to the USB drives, and none has to be plugged in.
 
-- [ ] Camera: a command that records and sends the video instead of storing it. It ends by itself if
-      the computer disappears, and never runs without a network.
-- [ ] App: a "Test recording" button, with a length or until Stop. Saved in a separate "Tests" folder,
-      so tests don't mix with games, but can still be stitched (for example to check a calibration).
+- [x] Camera: a command that records and sends the video instead of storing it. If the computer or the
+      network disappears, it just stops, and doesn't go on to the drives (decided 2026-12-23).
+- [x] App: "Record to this computer...", with a length or until Stop. Saved in a separate "Tests"
+      folder, so tests don't mix with games, but can still be stitched.
+- [ ] Try it on the Pi: 5 minutes, then check length, frame rate and sound. Pull the cable during another.
 
 It tests the lenses, picture, sound, frame rate and heat. It doesn't test the USB drives: that still
 needs a normal recording. The camera can hold about 90 seconds of video during a network hiccup.

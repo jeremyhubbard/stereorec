@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""What a computer can ask the camera: start or stop recording, copy and delete videos. Run as root.
+"""What a computer can ask the camera: record, copy and delete videos, update. Run as root.
 
   start                             start recording, wait until it runs
   stop                              stop recording, wait until everything is on the drives
   status                            whether it's recording, as JSON
+  direct SECONDS                    record straight to the computer, not to the drives, until the time
+                                    is over (0: no limit) or the stop command; the video on stdout
   pause                             stop recording and don't start while videos are copied
   resume                            end the pause; recording stays off until the start command
   list                              the recordings on all drives, as JSON
   send DRIVE SESSION FILE OFFSET    one video file from OFFSET on, then its SHA-256 on stderr
   delete SESSION DRIVE FILE SHA-256 [DRIVE FILE SHA-256 ...]
                                     delete videos, if the computer's copies are the same
+  info                              version, temperature and free space, as JSON
+  update                            install the newest version from GitHub now
+  restart | off                     restart the Pi, or switch it off
+  passwords                         the live view's network and passwords, as JSON
+  logs                              what the camera logged, as JSON
+update, restart and off do nothing while it's recording.
 
 On a network the start command is the only way to start a recording. Without one the camera records
 by itself, see stereorec/recording_switch.py.
@@ -24,9 +32,11 @@ halfway can't keep the camera from recording the next game.
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
+import select
 import shlex
 import sys
 import time
@@ -38,6 +48,7 @@ from stereorec import recording_pause, recording_switch  # noqa: E402
 from stereorec.config import Config  # noqa: E402
 from stereorec.usb_manager import _mountpoint_of, _proc_mounts, list_usb_drives  # noqa: E402
 from stereorec.util import SESSION_ROOT_NAME, _fsync_dir  # noqa: E402
+from tools import device_commands  # noqa: E402
 
 PAUSE_S = 300.0
 _RENEW_S = 30.0
@@ -101,6 +112,9 @@ def _wait_for(done: Callable[[dict], bool], seconds: float) -> Tuple[bool, dict]
 
 
 def start() -> int:
+    if recording_switch.direct_pipe():
+        print("The camera is recording straight to a computer. Stop that first.", file=sys.stderr)
+        return 1
     was_on = recording_switch.is_on()
     recording_pause.cancel()
     recording_switch.turn_on()
@@ -114,6 +128,77 @@ def start() -> int:
         _wait_for(lambda r: not r["wanted"], _SETTLE_S)  # so the next start doesn't see an old report
     print(_PROBLEMS.get(report.get("problem"), _NOT_RUNNING), file=sys.stderr)
     return 1
+
+
+# Why a recording straight to the computer ended by itself.
+_ENDED = {
+    "too_hot": _PROBLEMS["too_hot"],
+    "camera": _PROBLEMS["camera"],
+    "start_failed": _PROBLEMS["camera"],
+    "stall": "The lenses stopped delivering a picture.",
+    "ffmpeg_exited": "The microphone or the video program stopped working.",
+    "clock_corrected": "The camera's clock was just corrected. Please start again.",
+    "drive_stuck": "The connection was too slow.",
+    "no_network": "The network connection dropped.",
+    "no_growth": "No more video came from the camera.",
+}
+
+
+def direct(seconds: int) -> int:
+    report = recording_switch.read_report()
+    if report is None or report["wanted"]:
+        print("The camera is already recording. Stop that first." if report else _NOT_RUNNING, file=sys.stderr)
+        return 1
+    if recording_pause.is_requested():
+        print("Videos are being copied, or copying was just broken off. Try again in 5 minutes.", file=sys.stderr)
+        return 1
+    for left_over in glob.glob(os.path.join(recording_pause.RUN_DIR, recording_switch.PIPE_PREFIX + "*")):
+        os.unlink(left_over)
+    name = f"{recording_switch.PIPE_PREFIX}{os.getpid()}"
+    path = os.path.join(recording_pause.RUN_DIR, name)
+    os.mkfifo(path, 0o600)
+    pipe = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # before the recorder opens its end
+    try:
+        recording_switch.turn_on(name)
+        received = _pass_on(pipe, path, seconds)
+    except BrokenPipeError:  # the computer is gone
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # or Python complains when it exits
+        return 1
+    finally:
+        if recording_switch.direct_pipe() == path:
+            recording_switch.turn_off()
+        os.close(pipe)
+        os.unlink(path)
+    _, report = _wait_for(lambda r: not r["wanted"], _SETTLE_S)
+    why = report.get("ended")
+    if received and why is None:
+        return 0
+    print(_ENDED.get(why, "The recording didn't start." if not received else "The recording broke off."), file=sys.stderr)
+    return 1
+
+
+def _pass_on(pipe: int, path: str, seconds: int) -> int:
+    """Send what the recorder writes into the pipe to the computer, until the end of the recording."""
+    out, received, ends = sys.stdout.buffer, 0, float("inf")
+    deadline = time.monotonic() + _START_WAIT_S
+    poller = select.poll()
+    poller.register(pipe, select.POLLIN)
+    while True:
+        events = poller.poll(200)
+        if events:
+            data = os.read(pipe, _CHUNK)
+            if not data:
+                return received  # the recorder closed its end
+            if not received and seconds:
+                ends = time.monotonic() + seconds
+            received += len(data)
+            out.write(data)
+            out.flush()
+        elif not received and (recording_switch.direct_pipe() != path or time.monotonic() > deadline):
+            return 0
+        if time.monotonic() > ends:
+            ends = float("inf")
+            recording_switch.turn_off()  # and then the last seconds still come
 
 
 def stop() -> int:
@@ -237,9 +322,26 @@ def main(argv: List[str]) -> int:
     simple = {"start": start, "stop": stop, "status": status, "pause": pause, "resume": resume}
     if len(argv) == 1 and argv[0] in simple:
         return simple[argv[0]]()
+    device = {
+        "info": lambda: device_commands.info(drive_folders()),
+        "update": device_commands.update,
+        "restart": lambda: device_commands.power("reboot"),
+        "off": lambda: device_commands.power("poweroff"),
+        "passwords": device_commands.passwords,
+        "logs": lambda: device_commands.logs(drive_folders()),
+    }
+    if len(argv) == 1 and argv[0] in device:
+        try:
+            print(json.dumps(device[argv[0]]()))
+            return 0
+        except device_commands.Refused as exc:
+            print(exc, file=sys.stderr)
+            return 1
     if argv == ["list"]:
         print(json.dumps({"recordings": recordings(drive_folders())}))
         return 0
+    if len(argv) == 2 and argv[0] == "direct" and argv[1].isdecimal():
+        return direct(int(argv[1]))
     if len(argv) == 5 and argv[0] == "send" and argv[4].isdecimal():
         return send(argv[1], argv[2], argv[3], int(argv[4]), drive_folders())
     if len(argv) >= 5 and argv[0] == "delete" and len(argv) % 3 == 2:

@@ -220,6 +220,7 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── log_failure_report.py   # crash diagnostics bundle, see Diagnosing watchdog/crash restarts
 │   ├── check_service_health.py # periodic "is stereorec still running" check, see same section
 │   ├── copy_videos.py          # answers the desktop app: start, stop, copy, delete
+│   ├── device_commands.py      # and update, restart, switch off, logs, ...
 │   ├── live_view_network.py    # Wi-Fi network, firewall and passwords for the live view
 │   └── list_usb_drives.py      # lists USB drives + port ids in recording priority order
 ├── systemd/
@@ -657,6 +658,12 @@ and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
   one needs a start command, or no network: then it starts by itself once copying is done, or 5
   minutes after the computer was last heard from.
 * **Updates wait** until copying is done, because an update restarts the recorder.
+* **Straight to the computer:** for testing, a recording can go to the app instead of the drives. No
+  drive is needed. If anything goes wrong, or the computer or the network disappears, it just stops
+  and the computer keeps what it has. After a dropped network the recorder stays off, and doesn't
+  start by itself, until it has seen a network again or the Pi restarts.
+* **Other commands:** `info`, `update` (now, instead of waiting for the timer), `restart`, `off`,
+  `passwords` (of the live view) and `logs`. While it's recording, `update`, `restart` and `off` refuse.
 * **Deleting needs a copy.** The tool deletes a recording only after comparing every video with the
   checksum of the computer's copy, and only while nothing is recorded. Everything else it does only
   reads the drives. The session's small log files stay.
@@ -725,7 +732,7 @@ The updater's own logs never touch the SD card either: it writes to
 drive is mounted (after an update it waits up to 30 s for the drive to come back) — same wear-reduction goal as
 [Reducing SD-card wear](#reducing-sd-card-wear).
 
-**On-demand check.** Instead of waiting up to 5 minutes:
+**On-demand check.** Instead of waiting up to 5 minutes, click **Update now** in the desktop app, or:
 ```bash
 sudo systemctl start stereorec-update.service    # runs one check immediately
 ```

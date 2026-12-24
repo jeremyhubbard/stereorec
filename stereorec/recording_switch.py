@@ -3,6 +3,9 @@
 Without a network the recorder records by itself, whatever the switch says. On a network it only
 records while this is on: from the start command until the stop command or a pause (recording_pause).
 A file in RAM, so a crash or an update doesn't end a recording, but it's off after every power-up.
+
+The file is empty for a normal recording. For one that goes straight to a computer and not to the
+drives, it holds the name of the pipe that leads there.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from stereorec import recording_pause
 
 SWITCH_NAME = "record"
 REPORT_NAME = "report.json"
+PIPE_PREFIX = "direct-"
 # The recorder reports at least every REPORT_S, except during a slow recovery step. Those end within
 # the service's WatchdogSec.
 REPORT_S = 5.0
@@ -33,10 +37,22 @@ def _remove(name: str) -> None:
         pass
 
 
-def turn_on() -> None:
+def turn_on(pipe: str = "") -> None:
     os.makedirs(recording_pause.RUN_DIR, exist_ok=True)
-    with open(_path(SWITCH_NAME), "w", encoding="ascii"):
-        pass
+    new = _path(SWITCH_NAME) + ".new"
+    with open(new, "w", encoding="ascii") as fh:
+        fh.write(pipe)
+    os.replace(new, _path(SWITCH_NAME))
+
+
+def direct_pipe() -> Optional[str]:
+    """Where a recording straight to a computer goes, or None if it isn't one."""
+    try:
+        with open(_path(SWITCH_NAME), "r", encoding="ascii") as fh:
+            name = fh.read()
+    except (OSError, ValueError):
+        return None
+    return _path(name) if name.startswith(PIPE_PREFIX) and name == os.path.basename(name) else None
 
 
 def turn_off() -> None:
@@ -64,7 +80,7 @@ def clear_report() -> None:
 
 
 def read_report() -> Optional[dict]:
-    """What the recorder is doing: wanted, recording, saved, problem. None if it isn't running."""
+    """What the recorder is doing: wanted, recording, saved, problem, ended. None if it isn't running."""
     try:
         with open(_path(REPORT_NAME), "r", encoding="ascii") as fh:
             status = json.load(fh)

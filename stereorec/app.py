@@ -61,6 +61,12 @@ class RecorderApp:
         self._network = NetworkWatch()
         self._want_record = False  # see _wants_recording()
         self._problem: Optional[str] = None  # why it isn't recording although it should
+        # The pipe to the computer while recording straight to it, see recording_switch.
+        self._direct: Optional[str] = None
+        self._direct_ended: Optional[str] = None  # why the last one ended, if not by command
+        # If the network drops during one, it just stops: no recording to the drives by itself
+        # until there has been a network again, or the Pi restarts.
+        self._after_direct = False
         self._reported: Optional[dict] = None
         self._reported_at = 0.0
         self._paused = False  # while videos are copied, see recording_pause
@@ -178,6 +184,11 @@ class RecorderApp:
         if not (stall or fault or thermal_danger):
             return
 
+        if self._direct is not None:
+            # Only a test, so no recovery: the computer keeps what it has.
+            self._end_direct("too_hot" if thermal_danger else "stall" if stall else fault_reason)
+            return
+
         if thermal_danger:
             logger.warning("Thermal danger zone reached -- safely stopping recording")
         elif stall:
@@ -279,13 +290,22 @@ class RecorderApp:
         self._problem = None
         paused = self._pause_requested()
         want = self._wants_recording() and not paused
+        mounts = self.usb_manager.mounts()
+        direct = recording_switch.direct_pipe() if want else None
+        if self._direct is not None and direct != self._direct:
+            self._ensure_stopped()
+            self._set_state(State.IDLE)
+            self._direct, self._want_record = None, False
+        if direct is not None:
+            self._drive_direct(direct, mounts)
+            return
         if want != self._want_record:
             why = "paused" if paused else "no network" if self._network.absent else "on a network, so by command only"
             logger.info("Recording turned %s (%s)", "on" if want else "off", why)
         if want and not self._want_record and self._state == State.IDLE:
             self._new_session()
         self._want_record = want
-        has_room = self._update_active_drive(self.usb_manager.mounts())
+        has_room = self._update_active_drive(mounts)
 
         if not want:
             # The drives stay mounted, so their videos can be copied.
@@ -326,6 +346,12 @@ class RecorderApp:
     def _wants_recording(self) -> bool:
         """Without a network recording starts by itself, on a network only by command."""
         self._network.update()
+        if self._after_direct:
+            if self._direct is None:
+                self._after_direct = self._network.absent or not self._network.connected
+            elif self._network.absent:
+                self._end_direct("no_network")
+            return recording_switch.is_on()
         if not (self._network.absent and self.config.auto_start):
             return recording_switch.is_on()
         if not self._network.connected:
@@ -333,6 +359,37 @@ class RecorderApp:
             # stops when the camera is connected again.
             recording_switch.turn_off()
         return True
+
+    # -- straight to a computer --------------------------------------------
+
+    def _drive_direct(self, pipe: str, mounts: Dict[str, str]) -> None:
+        """One recording that goes to a computer. The drives aren't used, or even needed."""
+        if self._active_label is not None and mounts.get(self._active_label) != self._active_mount:
+            self._release_active_drive()
+        if self._direct is not None:
+            return  # it's running
+        logger.info("Recording straight to a computer")
+        self._ensure_stopped()
+        self._direct, self._direct_ended, self._want_record = pipe, None, True
+        self._after_direct = True
+        with self._pending_lock:
+            hot = self._thermal_zone == ZONE_DANGER
+        if hot:
+            self._end_direct("too_hot")
+            return
+        self.recorder.new_session()
+        opened = self.camera_manager.open()
+        self._recovery_step_done()
+        if opened and self.recorder.start_direct(pipe):
+            self._set_state(State.RECORDING)
+        else:
+            self._end_direct("camera")
+
+    def _end_direct(self, why: Optional[str]) -> None:
+        """Something went wrong. The next _drive_state() stops it."""
+        logger.warning("Recording straight to a computer ends: %s", why)
+        self._direct_ended = why
+        recording_switch.turn_off()
 
     def _new_session(self) -> None:
         """Give a recording that starts after a break its own folder, named after its start."""
@@ -351,6 +408,7 @@ class RecorderApp:
             "recording": self.recorder.is_recording,
             "saved": not self.recorder.is_recording and self.recorder.unsaved_mb == 0,
             "problem": self._problem,
+            "ended": self._direct_ended,
         }
         now = time.monotonic()
         if status != self._reported or now - self._reported_at >= recording_switch.REPORT_S:
@@ -645,6 +703,7 @@ class RecorderApp:
         if self.state_manager is not None:
             self.state_manager.transition(new_state)
         on_backup = self._primary_drive is not None and self._active_label != self._primary_drive
+        on_backup = on_backup and self._direct is None
         if new_state != State.SHUTDOWN:  # _shutdown() turns the LEDs off, at the very end
             self.led_manager.set_state(new_state, on_backup_drive=on_backup)
 

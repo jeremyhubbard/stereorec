@@ -1,0 +1,145 @@
+"""Commands for the camera as a device, for tools/copy_videos.py: a fixed list, never free text.
+
+Each returns what to answer (as JSON), or raises Refused with a message for the user.
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import shutil
+import subprocess
+import time
+from typing import Dict, List
+
+from stereorec import recording_pause, recording_switch
+from stereorec.config import Config
+from stereorec.usb_manager import list_usb_drives
+from stereorec.util import read_cpu_temp_c
+
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+UPDATE_UNIT = "stereorec-update.service"
+UPDATE_LOG = "stereorec-update.log"
+# As long as systemd gives the update itself.
+_UPDATE_TIMEOUT_S = 1260
+_RECORDER_WAIT_S = 60.0
+_LOG_UNITS = (
+    "stereorec", "stereorec-update", "stereorec-live-view", "stereorec-health-check", "stereorec-failure-report@*",
+)
+_LOG_SESSIONS = 5
+_LOG_BYTES = 1024 * 1024  # of each log, the newest part
+
+
+class Refused(Exception):
+    pass
+
+
+def _run(*command: str, timeout: float = 30) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refused(f"{command[0]} didn't work: {exc}") from None
+
+
+def _refuse_while_recording() -> None:
+    report = recording_switch.read_report() or {}
+    if report.get("recording") or report.get("wanted"):
+        raise Refused("The camera is recording. Stop the recording first.")
+
+
+def version() -> dict:
+    words = _run("git", "-C", REPO_DIR, "log", "-1", "--format=%h %cs").stdout.split()
+    return {"version": words[0], "date": words[1]} if len(words) == 2 else {"version": "unknown", "date": ""}
+
+
+def info(folders: Dict[str, str]) -> dict:
+    config = Config.load()
+    names = {os.path.basename(drive.device): drive.label for drive in list_usb_drives(config)}
+    bytes_per_hour = (config.bitrate + (config.audio_bitrate if config.audio_enabled else 0)) / 8 * 3600
+    drives = []
+    for device, folder in folders.items():
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            continue
+        hours = max(0.0, free - config.min_free_mb * 2**20) / bytes_per_hour
+        drives.append({"name": names.get(device) or device, "free": free, "hours": round(hours, 1)})
+    return {**version(), "temperature": read_cpu_temp_c(), "drives": drives}
+
+
+def update() -> dict:
+    """Install the newest version now. The same update the timer does, so with the same checks."""
+    from tools import check_for_update
+
+    _refuse_while_recording()
+    if recording_pause.is_requested():
+        raise Refused("Videos are being copied, or copying was just broken off. Try again in 5 minutes.")
+    if not check_for_update.git_fetch():
+        raise Refused("The camera can't reach GitHub. Is your router connected to the internet?")
+    old, newest = check_for_update.git_rev_parse("HEAD"), check_for_update.git_rev_parse("@{u}")
+    if not old or not newest:
+        raise Refused("The camera can't tell which version it has.")
+    if old == newest:
+        return {"updated": False, **version()}
+    _run("systemctl", "start", UPDATE_UNIT, timeout=_UPDATE_TIMEOUT_S)
+    if check_for_update.git_rev_parse("HEAD") == old:
+        raise Refused(f"The update didn't work, so the camera kept its old version. {_why_not()}".strip())
+    deadline = time.monotonic() + _RECORDER_WAIT_S
+    while recording_switch.read_report() is None:
+        if time.monotonic() > deadline:
+            raise Refused("The update is installed, but the recorder doesn't answer yet. Check the camera in a minute.")
+        time.sleep(0.5)
+    return {"updated": True, **version()}
+
+
+def _why_not() -> str:
+    """The last problem in the updater's log."""
+    lines = _tail(os.path.join(Config.load().fallback_log_dir, UPDATE_LOG)).splitlines()
+    for line in reversed(lines):
+        for level in (" CRITICAL ", " ERROR ", " WARNING "):
+            if level in line:
+                return line.split(level, 1)[1]
+    return ""
+
+
+def power(action: str) -> dict:
+    """action: poweroff or reboot. Two seconds later, so the answer still gets out."""
+    _refuse_while_recording()
+    result = _run(
+        "systemd-run", "--quiet", "--on-active=2", "--timer-property=AccuracySec=100ms", "systemctl", action
+    )
+    if result.returncode != 0:
+        raise Refused(result.stderr.strip() or "It didn't work.")
+    return {}
+
+
+def passwords() -> dict:
+    from tools import live_view_network
+
+    try:
+        ssid, wifi_password, page_password = live_view_network.passwords()
+    except (OSError, KeyError):
+        raise Refused("The live view isn't set up on this camera.") from None
+    return {
+        "network": ssid, "wifi_password": wifi_password,
+        "page": f"http://{live_view_network.ADDRESS}", "page_password": page_password,
+    }
+
+
+def _tail(path: str) -> str:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(path) - _LOG_BYTES))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def logs(folders: Dict[str, str]) -> dict:
+    """The system's log since power-up, and the recorder's own logs of the last sessions."""
+    units: List[str] = [word for unit in _LOG_UNITS for word in ("-u", unit)]
+    parts = [("System log since power-up", _run("journalctl", "-b", "--no-pager", "-n", "20000", *units, timeout=60).stdout)]
+    found = [path for folder in folders.values() for path in glob.glob(os.path.join(folder, "*", "logs", "stereorec.log"))]
+    found.sort(key=lambda path: path.split(os.sep)[-3], reverse=True)
+    parts += [(path, _tail(path)) for path in found[:_LOG_SESSIONS]]
+    return {"text": "\n".join(f"===== {title}\n{text}" for title, text in parts)}

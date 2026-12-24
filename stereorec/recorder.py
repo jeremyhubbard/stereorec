@@ -9,6 +9,7 @@ footage loss with Picamera2/ffmpeg's standard recording API.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import threading
@@ -18,7 +19,7 @@ from typing import Callable, List, Optional, Tuple
 from stereorec import audio
 from stereorec.camera_manager import CameraManager
 from stereorec.config import Config
-from stereorec.drive_writer import BufferPool, DriveWriter
+from stereorec.drive_writer import BufferPool, ComputerWriter, DriveWriter
 from stereorec.state_manager import StateManager
 
 logger = logging.getLogger(__name__)
@@ -95,15 +96,34 @@ class Recorder:
         self._audio_failed = False
 
     def start(self, session_dir: str, state_manager: StateManager) -> bool:
-        picam2 = self.camera_manager.picam2
-        if picam2 is None:
-            logger.warning("Camera not open -- cannot start recording")
-            return False
         if self._pool.used > self._pool.limit // 2:
             logger.warning(
                 "Not recording yet: the drive still has to take %d MB of earlier footage",
                 self.unsaved_mb,
             )
+            return False
+        index, filename = self._next_filename(session_dir)
+        writer = DriveWriter(os.path.join(session_dir, filename), self._pool)
+        self._writers = [w for w in self._writers if not w.done] + [writer]
+        if not self._start(writer, self.config, state_manager):
+            return False
+        self._last_index = index
+        state_manager.register_video_file(filename)
+        state_manager.set_recording_active(True)
+        return True
+
+    def start_direct(self, pipe: str) -> bool:
+        """Record into a named pipe that leads to a computer. Uses no drive.
+
+        With RAM of its own: if the computer hangs, the next real recording must not suffer.
+        """
+        config = dataclasses.replace(self.config, video_container="ts")
+        return self._start(ComputerWriter(pipe, BufferPool.for_config(config)), config, None)
+
+    def _start(self, writer: DriveWriter, config: Config, state_manager: Optional[StateManager]) -> bool:
+        picam2 = self.camera_manager.picam2
+        if picam2 is None:
+            logger.warning("Camera not open -- cannot start recording")
             return False
         try:
             from picamera2.encoders import H264Encoder
@@ -111,8 +131,6 @@ class Recorder:
             logger.warning("picamera2 encoders/outputs unavailable -- cannot record")
             return False
 
-        index, filename = self._next_filename(session_dir)
-        path = os.path.join(session_dir, filename)
         encoder = output = None
         try:
             encoder = H264Encoder(
@@ -125,9 +143,7 @@ class Recorder:
                 logger.warning("Audio disabled for this session after an earlier failure")
             else:
                 audio_device = audio.resolve_audio_device(self.config)
-            writer = DriveWriter(path, self._pool)
-            output = audio.make_output(writer, audio_device, self.config)
-            self._writers = [w for w in self._writers if not w.done] + [writer]
+            output = audio.make_output(writer, audio_device, config)
 
             picam2.start_recording(encoder, output)
         except Exception:
@@ -146,12 +162,9 @@ class Recorder:
             logger.info("Recording audio from %s", audio_device)
         else:
             logger.info("Recording without audio")
-        self._last_index = index
         self._output = output
-        self._current_path = path
+        self._current_path = writer.path
         self._recording = True
-        state_manager.register_video_file(filename)
-        state_manager.set_recording_active(True)
 
         self._monitor_stop = threading.Event()  # one per run, see _monitor_loop
         self._monitor_thread = threading.Thread(
@@ -161,7 +174,7 @@ class Recorder:
             daemon=True,
         )
         self._monitor_thread.start()
-        logger.info("Recording started: %s", path)
+        logger.info("Recording started: %s", writer.path)
         return True
 
     def _next_filename(self, session_dir: str) -> Tuple[int, str]:
@@ -175,7 +188,7 @@ class Recorder:
             index += 1
 
     def _monitor_loop(
-        self, stop: threading.Event, output, state_manager: StateManager
+        self, stop: threading.Event, output, state_manager: Optional[StateManager]
     ) -> None:
         """Watch one recording run: ffmpeg alive and producing, drive keeping up.
 
@@ -231,7 +244,8 @@ class Recorder:
 
             if stop.is_set():
                 return
-            state_manager.touch()
+            if state_manager is not None:
+                state_manager.touch()
 
     def _handle_ffmpeg_exit(
         self, stop: threading.Event, output, returncode: int
@@ -281,7 +295,7 @@ class Recorder:
             self._recording = False
             # After a clock correction, recording has to resume quickly.
             wait_s = 0.0 if self._output.out_of_step else _FINISH_WAIT_S
-            self._report_writer(self._writers[-1], wait_s)
+            self._report_writer(self._output.writer, wait_s)
 
         if state_manager is not None:
             state_manager.set_recording_active(False)
