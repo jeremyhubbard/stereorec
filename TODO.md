@@ -212,8 +212,10 @@ enclosures can be compared.
       back in. Fixed, and tried again the same evening: it works again within seconds.
 - [x] Found by that test: the LED stayed plain red on the backup drive, because the camera's own
       `config.json` has a list of colors without one for that. It's now raspberry (purple-red) in that case.
-- [ ] Pull out the main drive once more and look at the LED: is raspberry different enough from red?
-      If not: white.
+- [x] Pull out the main drive once more (2026-12-23): everything fine. 1:27 on STEREOREC can be played, about
+      16 s are missing, and the drive worked again afterwards.
+- [ ] LED color on the backup drive: the first raspberry looked magenta, so it now has less blue. Look
+      again: is it different enough from both red and purple (the error color)?
 - [x] A pulled drive loses the newest video, because the kernel holds up to about 30 s back (2026-12-23: 22 s
       of 44 lost, and in the second test all 42 s). Decided: leave it for now. The app's test now records for
       90 s first, so there's always something on the drive to check.

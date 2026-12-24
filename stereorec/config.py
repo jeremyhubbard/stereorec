@@ -186,7 +186,7 @@ class Config:
             "RECORDING": (60, 0, 0),
             # Recording, but on a backup drive (not the drive this session
             # started recording on). Raspberry: redder than ERROR's purple.
-            "RECORDING_BACKUP": (60, 0, 20),
+            "RECORDING_BACKUP": (60, 0, 12),
             "RECOVERING": (60, 60, 0),
             "ERROR": (60, 0, 60),
             "SHUTDOWN": (0, 0, 0),
