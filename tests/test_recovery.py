@@ -18,6 +18,8 @@ from stereorec import (
     camera_manager,
     led_manager,
     logging_setup,
+    network,
+    recording_pause,
     state_manager,
     thermal_manager,
     usb_manager,
@@ -57,6 +59,11 @@ class FakeRecorder:
         self.started_in = []
         self.stops = 0
         self.during_stop = lambda: None
+        self.unsaved_mb = 0
+        self.sessions = 1
+
+    def new_session(self):
+        self.sessions += 1
 
     def start(self, session_dir, state_manager):
         self.is_recording = True
@@ -69,7 +76,9 @@ class FakeRecorder:
         self.during_stop()
 
 
-class RecoveryTest(unittest.TestCase):
+class RecorderCase(unittest.TestCase):
+    """A recorder with two drives, a fake camera and no network."""
+
     def setUp(self):
         self.drives = {}
         for name in ("A", "B"):
@@ -85,7 +94,15 @@ class RecoveryTest(unittest.TestCase):
         self.app.usb_manager.mounts = lambda: dict(self.mounts)
         self.camera = self.app.camera_manager = FakeCamera()
         self.recorder = self.app.recorder = FakeRecorder()
+        run = tempfile.TemporaryDirectory()
+        self.addCleanup(run.cleanup)
+        self.run_dir = run.name
+        # At the field: no network, and the camera has been on for a while.
+        self.network, self.now = False, 1000.0
         for patcher in (
+            mock.patch.object(recording_pause, "RUN_DIR", self.run_dir),
+            mock.patch.object(network, "connected", lambda: self.network),
+            mock.patch.object(network, "time", mock.Mock(monotonic=lambda: self.now)),
             mock.patch.object(util, "_fsync_dir"),
             mock.patch.object(app_module, "free_space_mb", lambda path: self.free[path]),
             mock.patch.object(app_module.sd_notify, "watchdog_enabled", return_value=True),
@@ -106,6 +123,8 @@ class RecoveryTest(unittest.TestCase):
     def active(self):
         return self.app._active_label
 
+
+class RecoveryTest(RecorderCase):
     def test_one_stall_costs_one_restart(self):
         self.app._tick()
         # Both monitors flag the dying pipeline while it's being torn down.

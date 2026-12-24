@@ -77,17 +77,22 @@ class Recorder:
         self._monitor_stop = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
         # Set once an audio recording's ffmpeg dies on its own (mic unplugged,
-        # device busy, unsupported format...). Every later run in this process
+        # device busy, unsupported format...). Every later run in this session
         # is video-only, so a bad microphone costs one recovery cycle and
         # never puts video at risk again.
         self._audio_failed = False
-        # Highest file number used so far in this process (= this session). File
+        # Highest file number used so far in this session. File
         # numbers keep counting up across a failover to the backup drive, so the
         # order of a session's files is clear even when they're split over two drives.
         self._last_index = 0
         self._pool = BufferPool.for_config(config)
         self._writers: List[DriveWriter] = []  # those not yet known to be done
         self._output = None  # of the current or latest recording
+
+    def new_session(self) -> None:
+        """Number the files from 1 again, and give the microphone another chance."""
+        self._last_index = 0
+        self._audio_failed = False
 
     def start(self, session_dir: str, state_manager: StateManager) -> bool:
         picam2 = self.camera_manager.picam2

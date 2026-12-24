@@ -114,7 +114,7 @@ The six states (`stereorec/states.py`) and what each means:
 | State | Meaning |
 |---|---|
 | `BOOTING` | Initial state; subsystems coming up. Left once boot completes. |
-| `IDLE` | Healthy and ready, but not recording (no intent, no USB, or low space). |
+| `IDLE` | Healthy and ready, but not recording (on a network without a start command, videos being copied, or low space). |
 | `RECORDING` | Camera streaming and the recorder is writing the session video file. |
 | `RECOVERING` | A fault was detected (USB loss, stall, encoder fault) or recording is wanted but conditions aren't yet met; the orchestrator is retrying. |
 | `ERROR` | Recovery attempts exhausted. The orchestrator still keeps self-healing so it can return to `RECORDING` if hardware recovers. After 5 failures in a row (starts that failed, or recordings that broke), it stays here between attempts until recording has run for 60 s without a problem. |
@@ -160,7 +160,7 @@ frame; it does nothing but update a timestamp for the frame-health monitor.
    if either is set, enter `RECOVERING` and tear down the pipeline.
 2. `_drive_state()` — reconcile actual state toward intent: if USB is absent → safe-stop and
    `IDLE`/`RECOVERING`; if a session dir isn't built yet → build it; gate on free space;
-   then `_ensure_recording()` or `_ensure_stopped()` depending on `_want_record` (set from `auto_start`).
+   then `_ensure_recording()` or `_ensure_stopped()` depending on `_want_record` (see [When it records](#when-it-records)).
 3. Pet the systemd watchdog (`WATCHDOG=1`), every tick and also between the slow steps of a
    stop or restart, so a slow but healthy recovery isn't killed. If any step above hangs, the
    pings stop and systemd restarts the process.
@@ -203,6 +203,9 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── recorder.py          # continuous session video writer (multi-file-aware)
 │   ├── audio.py             # USB mic detection + ALSA audio muxed into the recording
 │   ├── thermal_manager.py   # CPU temperature monitor (warning/danger zones)
+│   ├── network.py           # is the camera on a network?
+│   ├── recording_switch.py  # recording on command, and the recorder's status
+│   ├── recording_pause.py   # pauses the recorder while videos are copied
 │   ├── preview.py           # small pictures for the live view, only on request
 │   ├── live_view.py         # the live view page, a separate program
 │   ├── led_manager.py       # NeoPixel status LEDs (state + thermal indicator)
@@ -216,6 +219,7 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── update_button_watcher.py  # optional GPIO button -> on-demand update check
 │   ├── log_failure_report.py   # crash diagnostics bundle, see Diagnosing watchdog/crash restarts
 │   ├── check_service_health.py # periodic "is stereorec still running" check, see same section
+│   ├── copy_videos.py          # answers the desktop app: start, stop, copy recordings
 │   ├── live_view_network.py    # Wi-Fi network, firewall and passwords for the live view
 │   └── list_usb_drives.py      # lists USB drives + port ids in recording priority order
 ├── systemd/
@@ -399,8 +403,8 @@ sudo /opt/stereorec/venv/bin/pip install -r requirements.txt
 #    For FAT32:   sudo fatlabel /dev/sda1 STEREOREC
 #    For exFAT:   sudo exfatlabel /dev/sda1 STEREOREC
 #    For ext4:    sudo e2label  /dev/sda1 STEREOREC
-#    (exFAT/ext4 recommended: FAT32 caps a single file at 4 GB, and a long recording
-#     run will exceed that.)
+#    (ext4 recommended. exFAT drives got corrupted repeatedly in testing, and FAT32 caps a
+#     single file at 4 GB, which a long recording run will exceed.)
 
 # 5) Install and enable the service. Point ExecStart at the venv python if using one:
 #    edit systemd/stereorec.service -> ExecStart=/opt/stereorec/venv/bin/python -m stereorec
@@ -460,10 +464,32 @@ sudo reboot                      # then re-check status to confirm it came up un
 ```
 
 Notes for the boot path:
-* **No USB at boot is fine** — the app boots to `IDLE` and resumes on hotplug, so startup
-  never depends on the drive being present.
-* **`auto_start: true`** (the default in [`config.py`](stereorec/config.py)) means recording
-  begins automatically once a USB drive is detected.
+* **No USB at boot is fine** — the app waits and starts on hotplug, so startup never depends on the
+  drive being present.
+
+### When it records
+| | |
+|---|---|
+| **No network** (at the field) | Records by itself as soon as there's a USB drive. |
+| **On a network** (at home) | Records only after a start command, normally from the desktop app. |
+
+* **What counts as a network:** anything live plugged into the network port, or the Pi being on
+  somebody else's Wi-Fi. Internet isn't needed. The [live view](#live-view-over-wi-fi)'s own Wi-Fi
+  doesn't count.
+* **Plugging in the cable stops a recording that started by itself,** after 5 seconds. A shorter
+  contact doesn't.
+* **Unplugging it starts one after a minute.** Switch the Pi off first if you don't want that. A
+  recording that was started by command just goes on.
+* **After power-up** it waits until 30 seconds after the start of Linux before it decides that there's
+  no network, because a cable takes a moment to show.
+* A recording started by command goes on after a crash or an update, but not after a restart of the Pi.
+* Each recording that starts after a break gets its own session folder.
+
+The same commands on the Pi itself:
+```bash
+sudo /opt/stereorec/venv/bin/python /opt/stereorec/tools/copy_videos.py start   # or: stop, status
+```
+With `"auto_start": false` it never records by itself, only by command.
 
 ### Running manually (development / first run)
 ```bash
@@ -471,11 +497,11 @@ cd /opt/stereorec
 PYTHONPATH=/opt/stereorec /opt/stereorec/venv/bin/python -m stereorec
 ```
 
-By default the app starts recording **automatically on boot** (`auto_start: true` in
-[`config.py`](stereorec/config.py)); set `STEREOREC_AUTOSTART=0` (or `"auto_start": false` in
-config.json) to disable it and stay in `IDLE`.
+Without a network it starts recording by itself; on one it waits for the start command (see
+[When it records](#when-it-records)). Set `STEREOREC_AUTOSTART=0` (or `"auto_start": false` in
+config.json) to always wait.
 
-With auto-start on and no drive yet, the app waits in `RECOVERING` and begins recording the
+When it should record and there's no drive yet, the app waits in `RECOVERING` and begins the
 moment a USB drive is detected.
 
 ### Stopping the recorder without powering off the Pi
@@ -583,6 +609,7 @@ Off by default.
   only on the Pi, never in the repo. Phones can reach the page and nothing else on the Pi.
 * **Picture upside down?** The "Flip 180°" button turns it, and the phone remembers that. It only
   changes the page, never the recording.
+* **Pictures only while recording.** With the network cable plugged in, start a recording first.
 * **Recording comes first.** The recorder copies a small picture only when an open page asks for
   one, and stops doing that if it ever takes too long. The page is a separate low-priority program.
 
@@ -622,6 +649,18 @@ grep -i "live view" stereorec.log          # pictures handed over, and the slowe
 `sudo systemctl disable --now stereorec-live-view.service`, and restart. The Wi-Fi stays off;
 `sudo nmcli radio wifi on` turns it back on for other networks.
 
+### Recording and copying from a computer
+A desktop app (a separate project, SoccerVideoApp) starts and stops recordings over the network cable
+and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
+
+* **Copying ends a recording.** The drives stay mounted and the state LED is green (`IDLE`). The next
+  one needs a start command, or no network: then it starts by itself once copying is done, or 5
+  minutes after the computer was last heard from.
+* **Updates wait** until copying is done, because an update restarts the recorder.
+* **The tool only reads the drives.** It can't change or delete recordings. The app's SSH key can run this tool
+  and nothing else. The key needs `sudo` without a password, as on a standard Raspberry Pi OS; check
+  with `sudo -n true`, which should print nothing.
+
 ### Auto-updating over Ethernet
 > **Assumption this leans on: Ethernet is only ever connected to this device during
 > development, never during an unattended field recording.** That's what makes it safe to
@@ -645,7 +684,7 @@ offline since the check just times out fast):
 4. Only then interrupt recording: `systemctl stop stereorec` (graceful — finalizes the file
    exactly like a manual stop), light pixel 0 with `led_update_color` (cyan by default — see
    [Status LEDs](#configuration)), switch to the new commit, install changed service files, and
-   start `stereorec` again. Recording resumes via `auto_start` in a new session.
+   start `stereorec` again. If it was recording, it goes on in a new session.
    * **If the new version doesn't start,** code and service files are rolled back and the old
      version is started. This catches a crash while the program is loading (a bad import, say),
      not one that comes later.
@@ -1369,7 +1408,7 @@ overrides in this order (later wins):
 | `disable_fallback_log` | `false` | Skip the fallback handler entirely (console/journald + USB only). |
 | `detach_fallback_when_usb_present` | `true` | Detach the RAM fallback handler once the USB log attaches; reattach on removal. |
 | `session_dirname_format` | `"%Y%m%d_%H%M%S"` | `strftime` for `session_id`. |
-| `auto_start` | `true` | Begin recording as soon as the service starts and a drive is ready. |
+| `auto_start` | `true` | Record by itself when there's no network and a drive is ready. See [When it records](#when-it-records). |
 
 ---
 
@@ -1388,6 +1427,8 @@ gets the speed test, but only the recorder's usual drive gets a real recording.
 
 You can exercise most logic on a dev machine (Picamera2 absent → those subsystems
 degrade gracefully and log warnings) but full recording requires the Pi + cameras.
+
+With the network cable plugged in, start a recording first (see [When it records](#when-it-records)).
 
 ### 0. Quick import / syntax check (any machine)
 ```bash
@@ -1628,12 +1669,12 @@ footage. Worth deciding explicitly rather than adopting by default.
 ## Operational notes & limitations
 
 * **Reliability over connectivity / performance.** Picamera2 being absent will not crash the process; subsystems degrade and log.
-* **FAT32 4 GB limit** caps a single video file at 4 GB — a long recording run will exceed it; prefer exFAT/ext4. (Multi-file-per-session on recovery, above, does not work around this — each individual file is still capped.)
+* **FAT32 4 GB limit** caps a single video file at 4 GB — a long recording run will exceed it; prefer ext4. (Multi-file-per-session on recovery, above, does not work around this — each individual file is still capped.)
 * **Filesystem durability** assumes the USB honors `fsync`. Cheap drives that lie about
   flush can still lose the tail of the recording on power loss; the design minimizes but
   cannot fully eliminate that on dishonest hardware.
-* **New session per boot.** `session_id` is the boot timestamp, so each start creates a
-  fresh session folder; previous sessions are left intact, never resumed into.
+* **New session per boot,** and per recording that starts after a break. `session_id` is the time of
+  that, so each creates a fresh session folder; previous sessions are left intact, never resumed into.
 * **Runs as root.** The systemd unit has no `User=` directive, so the service runs as root —
   required for the NeoPixel `rpi_ws281x` PWM/DMA backend and for reliable camera/GPIO access.
 * **Anamorphic capture.** The recorder writes the ArduChip frame shrunk to `1920×1080`, without

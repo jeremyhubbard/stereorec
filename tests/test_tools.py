@@ -163,6 +163,15 @@ class UpdaterTest(unittest.TestCase):
             self.assertNotIn("stop", self.events)
         self.assert_on(1)
 
+    def test_no_update_while_videos_are_copied(self):
+        self.push({"stereorec/app.py": "VERSION = 2\n"})
+        with mock.patch.object(updater.recording_pause, "is_requested", return_value=True):
+            self.assertEqual(self.run_updater(), 0)
+        self.assertNotIn("stop", self.events)
+        self.assert_on(1)
+        self.assertEqual(self.run_updater(), 0)  # afterwards it goes through
+        self.assert_on(2)
+
     def test_syntax_error(self):
         self.push({"stereorec/app.py": "VERSION = = 2\n"})
         self.assert_recording_untouched()

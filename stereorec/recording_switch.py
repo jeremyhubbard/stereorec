@@ -1,0 +1,74 @@
+"""Recording on command, and how it's going. Shared by the recorder and tools/copy_videos.py.
+
+Without a network the recorder records by itself, whatever the switch says. On a network it only
+records while this is on: from the start command until the stop command or a pause (recording_pause).
+A file in RAM, so a crash or an update doesn't end a recording, but it's off after every power-up.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Optional
+
+from stereorec import recording_pause
+
+SWITCH_NAME = "record"
+REPORT_NAME = "report.json"
+# The recorder reports at least every REPORT_S, except during a slow recovery step. Those end within
+# the service's WatchdogSec.
+REPORT_S = 5.0
+_REPORT_VALID_S = 60.0
+
+
+def _path(name: str) -> str:
+    return os.path.join(recording_pause.RUN_DIR, name)
+
+
+def _remove(name: str) -> None:
+    try:
+        os.unlink(_path(name))
+    except OSError:
+        pass
+
+
+def turn_on() -> None:
+    os.makedirs(recording_pause.RUN_DIR, exist_ok=True)
+    with open(_path(SWITCH_NAME), "w", encoding="ascii"):
+        pass
+
+
+def turn_off() -> None:
+    _remove(SWITCH_NAME)
+
+
+def is_on() -> bool:
+    return os.path.exists(_path(SWITCH_NAME))
+
+
+def report(status: dict) -> bool:
+    """Called by the recorder. Never raises: this must not disturb a recording."""
+    try:
+        new = _path(REPORT_NAME) + ".new"
+        with open(new, "w", encoding="ascii") as fh:
+            json.dump({**status, "at": time.monotonic()}, fh)
+        os.replace(new, _path(REPORT_NAME))
+        return True
+    except OSError:
+        return False
+
+
+def clear_report() -> None:
+    _remove(REPORT_NAME)
+
+
+def read_report() -> Optional[dict]:
+    """What the recorder is doing: wanted, recording, saved, problem. None if it isn't running."""
+    try:
+        with open(_path(REPORT_NAME), "r", encoding="ascii") as fh:
+            status = json.load(fh)
+        age = time.monotonic() - status.pop("at")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return status if 0 <= age <= _REPORT_VALID_S else None

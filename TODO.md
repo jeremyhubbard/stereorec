@@ -34,7 +34,8 @@ See what the camera sees on a phone, next to the field and without internet.
 
 - [x] Build it: the Pi runs its own Wi-Fi network and a small web page, with a new picture about
       every 2 seconds (2026-12-22, tested on the PC only). Setup: "Live view over Wi-Fi" in the README.
-- [ ] Try it on the Pi: the network starts, both passwords work, and it turns off after 10 minutes.
+- [x] Try it on the Pi: the live view works (2026-12-23).
+- [ ] It turns off once nobody has been connected for 10 minutes.
 - [ ] Try it with an iPhone and an Android phone.
 - [ ] Phones can't reach anything else: `ssh` to 10.5.5.1 from the live view network must fail.
 - [ ] Record for 30 minutes with the page open, and 30 without. No gaps, about 30 fps, and compare
@@ -117,3 +118,51 @@ Steps to evaluate:
 - Agree on what counts as winning or losing the ball: tackles, interceptions, loose balls, and balls
   out of play.
 - Check the results against a few minutes counted by hand.
+
+## 5. Easier copying of videos to the computer
+
+Get the recordings from the Pi to the PC with as little work as possible. Two hours of video is
+about 11 GB.
+
+Wanted (2026-12-23): simple enough for someone who isn't very technical. The network cable is the
+preferred way, and pulling a USB drive must stay possible. Today that takes 9 steps through WSL,
+because Windows can't read the drives' Linux file system (ext4), and a forgotten step can damage it.
+
+Proposed:
+
+- [ ] Over the cable, with the desktop app (`D:\TestFolder\SoccerVideoApp`, started 2026-12-23). The Pi
+      pauses recording and the drives stay in it. Built and tested on the PC only: try it with the Pi.
+- [ ] From a pulled drive: the app does the WSL steps itself. It opens the drive read-only, so a
+      mistake can't damage it.
+- [x] Keep ext4 (2026-12-23). Windows can read exFAT directly, but it was tried and several drives
+      got corrupted even in short tests. The recorder's automatic check and repair is for ext4 only.
+- [ ] Test both ways with a full game.
+
+Points to settle:
+
+- The Pi started recording at power-up, so also at home. Decided 2026-12-23: on a network (with or
+  without internet) it records only when told to by the app, and connecting stops a recording that
+  started by itself. Without a network it records by itself. Built, tested on the PC only. Try on the Pi:
+  - [ ] Cable plugged in, power up: the LED turns green and nothing is recorded.
+  - [ ] Start and stop from the app. The LED turns red, then green.
+  - [ ] No cable, live view on, power up: it records by itself.
+  - [ ] Plug in the cable during that: it stops after about 5 seconds, and the video plays to the end.
+- After a drive change, one game is split over both drives. The copy should put it back together.
+- Check every copy before anything may be deleted from a drive, and never delete without asking.
+- The videos show children: a password is needed, and nothing may be reachable from the live view's
+  Wi-Fi.
+- Later this can be the first step of one script that copies, stitches and calculates the metrics.
+
+## 6. Test recordings straight to the computer
+
+For testing only: the camera sends the video over the network cable while recording, and the desktop
+app saves it. Nothing is written to the USB drives, and none has to be plugged in. First finish
+testing item 5, because this uses the same connection and start command.
+
+- [ ] Camera: a command that records and sends the video instead of storing it. It ends by itself if
+      the computer disappears, and never runs without a network.
+- [ ] App: a "Test recording" button, with a length or until Stop. Saved in a separate "Tests" folder,
+      so tests don't mix with games, but can still be stitched (for example to check a calibration).
+
+It tests the lenses, picture, sound, frame rate and heat. It doesn't test the USB drives: that still
+needs a normal recording. The camera can hold about 90 seconds of video during a network hiccup.

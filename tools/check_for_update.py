@@ -45,6 +45,7 @@ from typing import Dict, Optional, Set
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_DIR)
 
+from stereorec import recording_pause  # noqa: E402
 from stereorec.config import Config  # noqa: E402
 from stereorec.led_manager import LedManager  # noqa: E402
 from stereorec.tool_logs import copy_to_usb, setup_logging  # noqa: E402
@@ -587,6 +588,11 @@ def main() -> int:
         )
         flush_log_to_usb(config)
         return 1
+
+    if recording_pause.is_requested():  # restarting the recorder unmounts the drives
+        logger.info("Not updating to %s yet: videos are being copied", remote[:8])
+        flush_log_to_usb(config)
+        return 0
 
     logger.info("Update available: %s -> %s", local[:8], remote[:8])
     units = prepare_update(local, remote)

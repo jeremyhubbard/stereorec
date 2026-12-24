@@ -18,10 +18,11 @@ import threading
 import time
 from typing import Dict, Optional
 
-from stereorec import logging_setup, sd_notify
+from stereorec import logging_setup, recording_pause, recording_switch, sd_notify
 from stereorec.camera_manager import CameraManager
 from stereorec.config import Config
 from stereorec.led_manager import LedManager
+from stereorec.network import NetworkWatch
 from stereorec.preview import PreviewTap
 from stereorec.recorder import CLOCK_CORRECTED, Recorder
 from stereorec.state_manager import StateManager, read_previous
@@ -57,7 +58,12 @@ SHUTDOWN_STATE_S = 5.0
 class RecorderApp:
     def __init__(self, config: Config):
         self.config = config
-        self._want_record = config.auto_start
+        self._network = NetworkWatch()
+        self._want_record = False  # see _wants_recording()
+        self._problem: Optional[str] = None  # why it isn't recording although it should
+        self._reported: Optional[dict] = None
+        self._reported_at = 0.0
+        self._paused = False  # while videos are copied, see recording_pause
         self._running = False
         self._shutdown_done = False
 
@@ -156,6 +162,7 @@ class RecorderApp:
     def _tick(self) -> None:
         self._handle_faults()
         self._drive_state()
+        self._report()
         self._pet_watchdog()
 
     def _handle_faults(self) -> None:
@@ -269,21 +276,37 @@ class RecorderApp:
         )
 
     def _drive_state(self) -> None:
+        self._problem = None
+        paused = self._pause_requested()
+        want = self._wants_recording() and not paused
+        if want != self._want_record:
+            why = "paused" if paused else "no network" if self._network.absent else "on a network, so by command only"
+            logger.info("Recording turned %s (%s)", "on" if want else "off", why)
+        if want and not self._want_record and self._state == State.IDLE:
+            self._new_session()
+        self._want_record = want
         has_room = self._update_active_drive(self.usb_manager.mounts())
 
-        if not self._want_record:
+        if not want:
+            # The drives stay mounted, so their videos can be copied.
             self._ensure_stopped()
-            self._set_state(State.IDLE)
+            # Right after power-up it isn't known yet whether there's a network: still BOOTING.
+            if self._state != State.BOOTING or self._network.seen or not self.config.auto_start:
+                self._set_state(State.IDLE)
+            if paused and self.recorder.unsaved_mb == 0:
+                recording_pause.confirm(True)
             return
 
         if self.session_dir is None:
             # No drive present (or none whose session dir could be created).
+            self._problem = "no_drive"
             self._ensure_stopped()
             self._set_state(State.RECOVERING)
             return
 
         if not has_room:
             # Every present drive is below min_free_mb.
+            self._problem = "drives_full"
             self._ensure_stopped()
             self._set_state(State.IDLE)
             return
@@ -291,11 +314,60 @@ class RecorderApp:
         with self._pending_lock:
             thermal_zone = self._thermal_zone
         if thermal_zone == ZONE_DANGER:
+            self._problem = "too_hot"
             self._ensure_stopped()
             self._set_state(State.RECOVERING)
             return
 
         self._ensure_recording()
+        if not self.recorder.is_recording:
+            self._problem = "camera"
+
+    def _wants_recording(self) -> bool:
+        """Without a network recording starts by itself, on a network only by command."""
+        self._network.update()
+        if not (self._network.absent and self.config.auto_start):
+            return recording_switch.is_on()
+        if not self._network.connected:
+            # A command ends with the network it came from. This recording goes on by itself, and
+            # stops when the camera is connected again.
+            recording_switch.turn_off()
+        return True
+
+    def _new_session(self) -> None:
+        """Give a recording that starts after a break its own folder, named after its start."""
+        if self.session_dir is not None:
+            self._release_active_drive()
+        self._drive_state_managers = {}
+        self._primary_drive = None
+        self.session_id = datetime.datetime.now().strftime(self.config.session_dirname_format)
+        self.recorder.new_session()
+        logger.info("New session, session_id=%s", self.session_id)
+
+    def _report(self) -> None:
+        """Tell tools/copy_videos.py how it's going."""
+        status = {
+            "wanted": self._want_record,
+            "recording": self.recorder.is_recording,
+            "saved": not self.recorder.is_recording and self.recorder.unsaved_mb == 0,
+            "problem": self._problem,
+        }
+        now = time.monotonic()
+        if status != self._reported or now - self._reported_at >= recording_switch.REPORT_S:
+            if recording_switch.report(status):
+                self._reported, self._reported_at = status, now
+
+    def _pause_requested(self) -> bool:
+        paused = recording_pause.is_requested()
+        if paused != self._paused:
+            self._paused = paused
+            logger.info("Recording %s", "pauses: videos are being copied" if paused else "is no longer paused")
+            if paused:
+                # Copying ends the recording for good. On a network the next one needs a command.
+                recording_switch.turn_off()
+        if not paused:
+            recording_pause.confirm(False)
+        return paused
 
     def _pet_watchdog(self) -> None:
         if sd_notify.watchdog_enabled():
@@ -581,6 +653,7 @@ class RecorderApp:
             return
         self._shutdown_done = True
         logger.info("Shutting down")
+        recording_switch.clear_report()
         self._ensure_stopped()
         self.thermal_manager.stop()
         if self.preview is not None:

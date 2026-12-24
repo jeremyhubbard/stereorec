@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""What a computer can ask the camera: start or stop recording, and copy the videos. Run as root.
+
+  start                             start recording, wait until it runs
+  stop                              stop recording, wait until everything is on the drives
+  status                            whether it's recording, as JSON
+  pause                             stop recording and don't start while videos are copied
+  resume                            end the pause; recording stays off until the start command
+  list                              the recordings on all drives, as JSON
+  send DRIVE SESSION FILE OFFSET    one video file from OFFSET on, then its SHA-256 on stderr
+
+On a network the start command is the only way to start a recording. Without one the camera records
+by itself, see stereorec/recording_switch.py.
+
+Used by the SoccerVideoApp over SSH. Its key may run only this, as "--ssh COMMAND LINE" (see
+authorized_keys on the Pi). Only reads the drives: nothing here can change or delete a recording.
+
+The pause ends by itself PAUSE_S after the last sign of life, so a computer that disappears
+halfway can't keep the camera from recording the next game.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import sys
+import time
+from typing import Callable, Dict, List, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from stereorec import recording_pause, recording_switch  # noqa: E402
+from stereorec.config import Config  # noqa: E402
+from stereorec.usb_manager import _mountpoint_of, _proc_mounts, list_usb_drives  # noqa: E402
+from stereorec.util import SESSION_ROOT_NAME  # noqa: E402
+
+PAUSE_S = 300.0
+_RENEW_S = 30.0
+_PAUSE_WAIT_S = 90.0
+_START_WAIT_S = 45.0
+_STOP_WAIT_S = 90.0
+_SETTLE_S = 5.0
+_CHUNK = 1024 * 1024
+_VIDEO_TYPES = (".ts", ".mp4")
+
+
+def drive_folders() -> Dict[str, str]:
+    """{device name: STEREOREC folder} of every mounted USB drive."""
+    mounts = _proc_mounts()
+    folders = {}
+    for drive in list_usb_drives(Config.load()):
+        mount = _mountpoint_of(drive.device, mounts)
+        root = os.path.join(mount, SESSION_ROOT_NAME) if mount else ""
+        if root and os.path.isdir(root):
+            folders[os.path.basename(drive.device)] = root
+    return folders
+
+
+def recordings(folders: Dict[str, str]) -> List[dict]:
+    found = []
+    for drive, root in folders.items():
+        for session in sorted(os.listdir(root)):
+            folder = os.path.join(root, session)
+            if not os.path.isfile(os.path.join(folder, "state.json")):
+                continue  # for example the folders with the tools' logs
+            files = [
+                {"name": entry.name, "size": entry.stat().st_size}
+                for entry in os.scandir(folder)
+                if entry.is_file(follow_symlinks=False) and entry.name.endswith(_VIDEO_TYPES)
+            ]
+            found.append({"drive": drive, "session": session, "files": [f for f in files if f["size"]]})
+    return found
+
+
+# Why it can't record. Except for the camera, which often works at the next try, waiting won't help.
+_PROBLEMS = {
+    "no_drive": "There's no USB drive in the camera that it can record to.",
+    "drives_full": "The camera's USB drives are full.",
+    "too_hot": "The camera is too hot to record. Let it cool down first.",
+    "camera": "The recorder gets no picture from the lenses. Switch the camera off and on, then try again.",
+}
+_NOT_RUNNING = "The recorder doesn't answer. If the camera was just switched on, wait a minute."
+
+
+def _wait_for(done: Callable[[dict], bool], seconds: float) -> Tuple[bool, dict]:
+    """Wait for a report from the recorder that's done(). Returns whether it came, and the last one."""
+    deadline = time.monotonic() + seconds
+    while True:
+        report = recording_switch.read_report()
+        if report is not None and done(report):
+            return True, report
+        if time.monotonic() > deadline:
+            return False, report or {}
+        time.sleep(0.2)
+
+
+def start() -> int:
+    was_on = recording_switch.is_on()
+    recording_pause.cancel()
+    recording_switch.turn_on()
+    _, report = _wait_for(
+        lambda r: r["wanted"] and (r["recording"] or r["problem"] not in (None, "camera")), _START_WAIT_S
+    )
+    if report.get("recording"):
+        return status()
+    if not was_on:
+        recording_switch.turn_off()  # or it would start unexpectedly, once the problem is gone
+        _wait_for(lambda r: not r["wanted"], _SETTLE_S)  # so the next start doesn't see an old report
+    print(_PROBLEMS.get(report.get("problem"), _NOT_RUNNING), file=sys.stderr)
+    return 1
+
+
+def stop() -> int:
+    recording_switch.turn_off()
+    stopped, report = _wait_for(lambda r: not r["wanted"] and r["saved"], _STOP_WAIT_S)
+    if stopped:
+        return status()
+    print("The camera didn't finish saving in time." if report else _NOT_RUNNING, file=sys.stderr)
+    return 1
+
+
+def status() -> int:
+    report = recording_switch.read_report()
+    if report is None:
+        print(_NOT_RUNNING, file=sys.stderr)
+        return 1
+    problem = _PROBLEMS.get(report["problem"])
+    print(json.dumps({"recording": report["recording"], "problem": problem}))
+    return 0
+
+
+def pause() -> int:
+    recording_pause.request(PAUSE_S)
+    deadline = time.monotonic() + _PAUSE_WAIT_S
+    while not recording_pause.is_confirmed():
+        if time.monotonic() > deadline:
+            recording_pause.cancel()
+            print("The recorder didn't stop recording in time. Is it running?", file=sys.stderr)
+            return 1
+        time.sleep(0.2)
+    print("{}")
+    return 0
+
+
+def resume() -> int:
+    recording_pause.cancel()
+    print("{}")
+    return 0
+
+
+def send(drive: str, session: str, name: str, offset: int, folders: Dict[str, str]) -> int:
+    # Only what list shows can be sent, so no path from outside is ever used.
+    known = any(
+        r["drive"] == drive and r["session"] == session and name in [f["name"] for f in r["files"]]
+        for r in recordings(folders)
+    )
+    if not known or offset < 0:
+        print("This video isn't on the drives.", file=sys.stderr)
+        return 1
+    digest, place, renewed = hashlib.sha256(), 0, float("-inf")
+    out = sys.stdout.buffer
+    with open(os.path.join(folders[drive], session, name), "rb", buffering=0) as fh:
+        while chunk := fh.read(_CHUNK):
+            if time.monotonic() - renewed > _RENEW_S:
+                renewed = time.monotonic()
+                recording_pause.request(PAUSE_S)
+            digest.update(chunk)
+            if place + len(chunk) > offset:
+                out.write(chunk[max(0, offset - place) :])
+            place += len(chunk)
+    out.flush()
+    print(f"sha256 {digest.hexdigest()}", file=sys.stderr)
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if len(argv) == 2 and argv[0] == "--ssh":
+        try:
+            argv = shlex.split(argv[1])
+        except ValueError:
+            argv = []
+    simple = {"start": start, "stop": stop, "status": status, "pause": pause, "resume": resume}
+    if len(argv) == 1 and argv[0] in simple:
+        return simple[argv[0]]()
+    if argv == ["list"]:
+        print(json.dumps({"recordings": recordings(drive_folders())}))
+        return 0
+    if len(argv) == 5 and argv[0] == "send" and argv[4].isdecimal():
+        return send(argv[1], argv[2], argv[3], int(argv[4]), drive_folders())
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
