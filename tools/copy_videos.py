@@ -14,6 +14,7 @@
                                     delete videos, if the computer's copies are the same
   info                              version, temperature and free space, as JSON
   ready                             everything that matters before a game, as JSON
+  measure                           how the recording is doing right now, as JSON
   update                            install the newest version from GitHub now
   restart | off                     restart the Pi, or switch it off
   passwords                         the live view's network and passwords, as JSON
@@ -343,6 +344,7 @@ def main(argv: List[str]) -> int:
     device = {
         "info": lambda: device_commands.info(drive_folders()),
         "ready": device_commands.ready,
+        "measure": device_commands.measure,
         "update": device_commands.update,
         "restart": lambda: device_commands.power("reboot"),
         "off": lambda: device_commands.power("poweroff"),

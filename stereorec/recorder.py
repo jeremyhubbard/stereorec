@@ -336,5 +336,20 @@ class Recorder:
         return self._pool.used // 2**20
 
     @property
+    def progress(self) -> Optional[dict]:
+        """How the current file is doing, for the desktop app's endurance test. None if there's none."""
+        output = self._output
+        if not self._recording or output is None:
+            return None
+        writer = output.writer
+        return {
+            "file": "/".join(writer.path.split(os.sep)[-2:]),
+            "frames": output.frames,
+            "seconds": round(writer.age, 2),
+            "waiting": round(writer.seconds(writer.pending), 1),  # seconds of video not on the drive yet
+            "waited": round(writer.seconds(writer.max_pending), 1),  # the most so far
+        }
+
+    @property
     def is_recording(self) -> bool:
         return self._recording

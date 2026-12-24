@@ -412,7 +412,8 @@ class RecorderApp:
         }
         now = time.monotonic()
         if status != self._reported or now - self._reported_at >= recording_switch.REPORT_S:
-            if recording_switch.report(status):
+            measured = {"progress": self.recorder.progress, "camera_temperature": self.camera_manager.sensor_temp_c}
+            if recording_switch.report({**status, **measured}):
                 self._reported, self._reported_at = status, now
 
     def _pause_requested(self) -> bool:

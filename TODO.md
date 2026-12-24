@@ -25,8 +25,9 @@ Planned work, in order. Each item is evaluated before anything is built.
 - [ ] Stitching: make a new calibration from the first new-size recording. Calibrations made
       before the size change stitch new recordings wrongly.
 - [x] Stitching: make the script stop when a calibration and a recording have different layouts.
-- [ ] Check which stretch is right. `tools/correct_aspect.py` makes the picture 2.815 times as wide,
-      the stitching script 2 times. Measure something with a known shape.
+- [x] Check which stretch is right (2026-12-23): 2 times, as in the stitching script, or 2.1125 for
+      recordings made after the size change. Measured on balls in game footage. `tools/correct_aspect.py`
+      made the picture a third too wide and is corrected.
 
 ## 1. Live view over Wi-Fi
 
@@ -169,7 +170,7 @@ app saves it. Nothing is written to the USB drives, and none has to be plugged i
 - [x] Try it on the Pi for 5 minutes (2026-12-23: 5:01, 30.0 fps, no gaps or damage, sound to the end).
 - [x] Pull the cable during another (2026-12-23, twice): it stopped, and what arrived is complete. The
       camera needed 67 seconds to stop, now 20.
-- [ ] Pull the cable once more with that change: the LED should turn green within about 30 seconds.
+- [x] Pull the cable once more with that change (2026-12-23: the LED turned green after 23 seconds).
 
 It tests the lenses, picture, sound, frame rate and heat. It doesn't test the USB drives: that still
 needs a normal recording. A network hiccup of up to 20 seconds costs nothing: the
@@ -187,8 +188,9 @@ enclosures can be compared.
 - [x] Field rehearsal: the app says when to unplug the cable, switch on, wait and plug in again, then
       checks the recording that the camera made by itself. Built 2026-12-23.
 - [x] Try the field rehearsal with the real camera (2026-12-23: everything fine, 1:32 recorded).
-- [ ] Endurance test: record for a full game, with graphs of temperature, frame rate and how far the
-      drive is behind.
+- [x] Endurance test: record for a full game, with graphs of temperature, frame rate and how far the
+      drive is behind. Built 2026-12-23.
+- [ ] Try the endurance test with the real camera: 20 minutes first, then 2 hours in the enclosure.
 - [ ] Drive test: speed and pauses of both drives, and pull out the main drive to see the backup take
       over (`tools/hardware_test.py` already measures the speed).
 - [ ] Lens check: a large live picture with the sharpness of each lens, and whether the enclosure is in

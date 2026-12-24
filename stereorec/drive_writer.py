@@ -109,8 +109,12 @@ class DriveWriter:
 
     def seconds(self, size: int) -> float:
         """How many seconds of this recording ``size`` bytes hold."""
-        elapsed = time.monotonic() - self._started_at
-        return size * elapsed / self.received if self.received else 0.0
+        return size * self.age / self.received if self.received else 0.0
+
+    @property
+    def age(self) -> float:
+        """Seconds since the start."""
+        return time.monotonic() - self._started_at
 
     # -- threads -----------------------------------------------------------
 

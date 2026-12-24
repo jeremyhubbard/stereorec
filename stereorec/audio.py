@@ -149,7 +149,7 @@ def steady_timestamps(config: Config, with_audio: bool) -> List[str]:
 class RecorderFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
     """Picamera2 FfmpegOutput with its own start()/stop(), with or without ALSA audio.
 
-    Only outputframe() is reused. The stock class falls short in ways that matter here:
+    Of outputframe() only the counting is new. The stock class falls short in ways that matter here:
 
     * Its ffmpeg writes to the drive itself, so the camera stops whenever the drive
       pauses. Here ffmpeg writes to a pipe, and ``writer`` does the rest.
@@ -169,6 +169,11 @@ class RecorderFfmpegOutput(FfmpegOutput):  # type: ignore[misc,valid-type]
         # Set when sound and picture no longer match. stop() then doesn't let ffmpeg
         # finish what it's still holding.
         self.out_of_step = False
+        self.frames = 0  # from the encoder so far
+
+    def outputframe(self, *args, **kwargs) -> None:  # the parameters differ between Picamera2 versions
+        self.frames += 1
+        super().outputframe(*args, **kwargs)
 
     def command(self) -> List[str]:
         config = self.config

@@ -319,6 +319,16 @@ class CommandTest(SwitchCase):
         self.assertEqual(err.getvalue().count("doesn't answer"), 3)
         self.assertFalse(recording_switch.is_on())
 
+    def test_the_report_tells_how_it_is_going(self):
+        self.recorder.progress, self.camera.sensor_temp_c = {"frames": 5}, 61.0
+        self.app._reported_at = float("-inf")
+        self.tick()
+        report = recording_switch.read_report()
+        self.assertEqual((report["progress"], report["camera_temperature"]), ({"frames": 5}, 61.0))
+        self.recorder.progress = {"frames": 6}
+        self.tick()
+        self.assertEqual(recording_switch.read_report()["progress"], {"frames": 5})  # not at every tick
+
     def test_old_or_broken_reports_do_not_count(self):
         file = os.path.join(self.run_dir, recording_switch.REPORT_NAME)
         for content in ("", "[]", "{}", '{"at": 1e300}', '{"at": -100}', '{"at": "x"}'):

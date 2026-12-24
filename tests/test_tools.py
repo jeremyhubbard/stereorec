@@ -298,11 +298,11 @@ class UpdateLogTest(unittest.TestCase):
 
 
 class CorrectAspectTest(unittest.TestCase):
-    def test_width_is_even_and_matches_the_validated_size(self):
-        self.assertEqual(correct_aspect.corrected_width(1920, correct_aspect.DEFAULT_SQUEEZE), 5404)
-        self.assertEqual(correct_aspect.corrected_width(2028, 2.665), 5404)
+    def test_width_is_even_and_twice_the_camera_width(self):
+        self.assertEqual(correct_aspect.corrected_width(1920, correct_aspect.DEFAULT_SQUEEZE), 4056)
+        self.assertEqual(correct_aspect.corrected_width(1920, 2), 3840)
         for width in range(1000, 1100):
-            self.assertEqual(correct_aspect.corrected_width(width, 2.665) % 2, 0)
+            self.assertEqual(correct_aspect.corrected_width(width, 2.1125) % 2, 0)
 
 
 class FrameSizeTest(unittest.TestCase):

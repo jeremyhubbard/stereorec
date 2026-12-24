@@ -80,7 +80,8 @@ def clear_report() -> None:
 
 
 def read_report() -> Optional[dict]:
-    """What the recorder is doing: wanted, recording, saved, problem, ended. None if it isn't running."""
+    """What the recorder is doing: wanted, recording, saved, problem, ended, progress and
+    camera_temperature. None if it isn't running."""
     try:
         with open(_path(REPORT_NAME), "r", encoding="ascii") as fh:
             status = json.load(fh)

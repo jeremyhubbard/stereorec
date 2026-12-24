@@ -665,6 +665,9 @@ and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
 * **`ready`** answers whether everything is fine for a game: drives, microphone, power, temperature,
   software. It only looks, apart from a tiny file per drive to see if it can be written to, which it
   deletes again. The app adds a short recording straight to the computer.
+* **`measure`** tells how the recording is doing right now: frames so far, video waiting for the drive,
+  temperatures and power. The app's endurance test asks it every 15 seconds. It reads only what the
+  recorder already knows, so it doesn't touch the drives.
 * **Other commands:** `info`, `update` (now, instead of waiting for the timer), `restart`, `off`,
   `passwords` (of the live view) and `logs`. While it's recording, `update`, `restart` and `off` refuse.
 * **Deleting needs a copy.** The tool deletes a recording only after comparing every video with the
@@ -892,17 +895,19 @@ it only shrinks the frame to `1920×1080` for the encoder, and correction is a d
 ```bash
 python3 tools/correct_aspect.py /media/pi/STEREOREC/<session>/video.ts
 # a recording from before the recorder shrank the frame (its right eye is cut off):
-python3 tools/correct_aspect.py <video> --squeeze 2.665
+python3 tools/correct_aspect.py <video> --squeeze 2
 # or with an explicit target width:
-python3 tools/correct_aspect.py <video> --target-width 5404
+python3 tools/correct_aspect.py <video> --target-width 4056
 ```
 
 It stretches the frame's width via ffmpeg's `scale` filter (re-encoding, since the geometry
 changes) to un-squeeze the two eyes back to their correct proportions. The default squeeze
-factor (`2.815`) is for the `2028×1080` mode recorded at `1920×1080`. It comes from `2.665`, which was
-empirically validated for a `2028×1520` capture correcting to `5404×1520`, times `2028 / 1920`.
+factor (`2.1125`) is for the `2028×1080` mode recorded at `1920×1080`. Each eye is squeezed to half
+its width, so the frame needs `2`, times `2028 / 1920` because the recorder shrank it. This was checked
+on game footage from before the shrinking (2026-12-23): balls come out round at `2`, and egg-shaped at
+the `2.665` used earlier. Videos corrected with the old factors (`2.665`, `2.815`) are a third too wide.
 Recompute it for your own mode/HAT if different: the `2028×1520` mode is also recorded at
-`1920×1080`, so it needs `2.0`. Doing this live isn't possible: the encoder takes at most 1920 columns.
+`1920×1080`, so by calculation it needs `1.5`. Doing this live isn't possible: the encoder takes at most 1920 columns.
 
 > **No automated aspect-ratio self-check.** An earlier design of this recorder warned
 > automatically when the captured frame looked "too narrow" to be a combined stereo pair,

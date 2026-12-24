@@ -186,6 +186,27 @@ class RecorderTest(unittest.TestCase):
         self.start()
         self.assertEqual(self.output.device, MIC)
 
+    def test_progress(self):
+        self.assertIsNone(self.rec.progress)
+        drive = self.freeze_drive()
+        self.start()
+        self.assertTrue(drive.reached.wait(5))
+        time.sleep(0.5)
+        one = self.rec.progress
+        self.assertTrue(one["file"].endswith("/video.ts"))
+        self.assertGreater(one["frames"], 20)
+        self.assertGreater(one["waiting"], 0.2)  # the drive takes nothing
+        self.assertGreaterEqual(one["waited"], one["waiting"])
+        drive.thaw()
+        time.sleep(0.3)
+        two = self.rec.progress
+        self.assertGreater(two["frames"], one["frames"])
+        self.assertGreater(two["seconds"], one["seconds"])
+        self.assertLess(two["waiting"], 0.2)
+        self.assertGreaterEqual(two["waited"], 0.2)
+        self.rec.stop()
+        self.assertIsNone(self.rec.progress)
+
     def test_frozen_drive_does_not_disturb_recording_or_stopping(self):
         drive = self.freeze_drive()
         self.start()

@@ -106,6 +106,22 @@ def ready() -> dict:
     }
 
 
+def measure() -> dict:
+    """For the app's endurance test, which asks this all the time. So nothing slow, and no drives."""
+    report = recording_switch.read_report()
+    if report is None:
+        raise Refused("The recorder doesn't answer.")
+    return {
+        "wanted": report["wanted"],
+        "recording": report["recording"],
+        "problem": report["problem"],
+        "progress": report.get("progress"),
+        "camera_temperature": report.get("camera_temperature"),
+        "temperature": read_cpu_temp_c(),
+        "throttled": read_throttled_flags(),
+    }
+
+
 def update() -> dict:
     """Install the newest version now. The same update the timer does, so with the same checks."""
     from tools import check_for_update

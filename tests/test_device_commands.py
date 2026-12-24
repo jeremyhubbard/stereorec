@@ -128,6 +128,15 @@ class DeviceTest(unittest.TestCase):
         self.assertFalse([line for line in self.ran if not line.startswith(("git", "systemctl is-enabled"))])
         self.assertEqual(os.listdir(self.dir), ["report.json"])  # nothing is left on the drive
 
+    def test_measure(self):
+        progress = {"file": "s/video.ts", "frames": 900, "seconds": 30.0, "waiting": 0.1, "waited": 2.0}
+        recording_switch.report({**IDLE, "wanted": True, "recording": True, "progress": progress, "camera_temperature": 61.0})
+        code, answer, _ = self.ask("measure")
+        self.assertEqual((code, answer["recording"], answer["progress"], answer["camera_temperature"]), (0, True, progress, 61.0))
+        self.assertFalse([line for line in self.ran if not line.startswith("vcgencmd")])
+        recording_switch.clear_report()
+        self.assertIn("doesn't answer", self.ask("measure")[2])
+
     def test_passwords(self):
         self.assertIn("isn't set up", self.ask("passwords")[2])
         network, page = os.path.join(self.dir, "network"), os.path.join(self.dir, "page")

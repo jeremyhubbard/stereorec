@@ -41,6 +41,7 @@ class FakeCamera:
     def __init__(self):
         self.picam2 = None
         self.works = True
+        self.sensor_temp_c = None
 
     def open(self):
         self.picam2 = object() if self.works else None
@@ -60,6 +61,7 @@ class FakeRecorder:
         self.stops = 0
         self.during_stop = lambda: None
         self.unsaved_mb = 0
+        self.progress = None
         self.sessions = 1
 
     def new_session(self):

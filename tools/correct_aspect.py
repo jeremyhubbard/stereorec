@@ -4,20 +4,20 @@
 On this HAT, both stereo eyes are packed anamorphically into a standard
 single-sensor-shaped frame (e.g. 2028x1520, itself 4:3) rather than a visibly
 wide combined frame. StereoRec shrinks that frame to 1920x1080 for the encoder;
-this script un-squeezes it afterward by stretching its width, matching the
-correction empirically validated during bring-up (2028x1520 -> 5404x1520).
+this script un-squeezes it afterward by stretching its width: each eye was squeezed to
+half its width, so 2028 columns become 4056. Balls in game footage come out round that way.
 
 This is a deliberate offline/post-processing step -- doing it live during
 recording isn't possible: the Pi 4's encoder takes at most 1920 columns.
 
 Recordings made before the recorder shrank the frame are also 1920x1080, but there
-the encoder had cut off the right edge instead. They need --squeeze 2.665.
+the encoder had cut off the right edge instead. They need --squeeze 2.
 
 Usage:
     python3 correct_aspect.py video.ts
     python3 correct_aspect.py video.ts -o corrected.mp4
-    python3 correct_aspect.py old_video.ts --squeeze 2.665
-    python3 correct_aspect.py video.ts --target-width 5404
+    python3 correct_aspect.py old_video.ts --squeeze 2
+    python3 correct_aspect.py video.ts --target-width 4056
 """
 
 from __future__ import annotations
@@ -30,9 +30,9 @@ import subprocess
 import sys
 from typing import Tuple
 
-# 2.665 was empirically validated on 2028 columns (-> 5404). The recorder now shrinks
+# The camera's 2028 columns hold both eyes at half their width (-> 4056). The recorder shrinks
 # those to 1920, so they need stretching by 2028/1920 more to reach the same width.
-DEFAULT_SQUEEZE = 2.815
+DEFAULT_SQUEEZE = 4056 / 1920
 
 
 def eprint(*args) -> None:
@@ -85,7 +85,7 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--squeeze", type=float, default=None,
-        help=f"Width multiplier to apply (default {DEFAULT_SQUEEZE})",
+        help=f"Width multiplier to apply (default {DEFAULT_SQUEEZE:.4f})",
     )
     group.add_argument(
         "--target-width", type=int, default=None,
@@ -122,7 +122,7 @@ def main() -> int:
     ]
     print(f"Source: {width}x{height}  ->  corrected: {target_width}x{height}")
     if args.squeeze is None and args.target_width is None:
-        print("If the right eye is cut off, this is an older recording: use --squeeze 2.665")
+        print("If the right eye is cut off, this is an older recording: use --squeeze 2")
     eprint("Running:", " ".join(cmd))
     result = subprocess.run(cmd)
     if result.returncode == 0:
