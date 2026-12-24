@@ -148,7 +148,8 @@ Points to settle:
   - [x] Cable plugged in, power up: nothing is recorded (2026-12-23).
   - [x] Start and stop from the app (2026-12-23, about 20 seconds in a folder of its own).
   - [x] No cable, power up: it records by itself (2026-12-23, 59 s, 30 fps, complete).
-  - [ ] The same for longer, with the live view open on a phone.
+  - [x] The same for longer (2026-12-23: 20 min in one file, 30.0 fps, no gaps, sound to the end).
+  - [x] The same with the live view open on a phone: works (2026-12-23, tried in a separate recording).
   - [x] Plug in the cable during that: it stops by itself, and the video is complete (2026-12-23, 32 s).
 - After a drive change, one game is split over both drives. The copy should put it back together.
 - Check every copy before anything may be deleted from a drive, and never delete without asking.
