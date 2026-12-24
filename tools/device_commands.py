@@ -13,9 +13,10 @@ import time
 from typing import Dict, List
 
 from stereorec import recording_pause, recording_switch
+from stereorec.audio import resolve_audio_device
 from stereorec.config import Config
-from stereorec.usb_manager import list_usb_drives
-from stereorec.util import read_cpu_temp_c
+from stereorec.usb_manager import _mountpoint_of, _proc_mounts, list_usb_drives
+from stereorec.util import is_writable_dir, read_cpu_temp_c, read_throttled_flags
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UPDATE_UNIT = "stereorec-update.service"
@@ -52,19 +53,57 @@ def version() -> dict:
     return {"version": words[0], "date": words[1]} if len(words) == 2 else {"version": "unknown", "date": ""}
 
 
+def _hours(free: float, config: Config) -> float:
+    """How much video fits."""
+    bytes_per_hour = (config.bitrate + (config.audio_bitrate if config.audio_enabled else 0)) / 8 * 3600
+    return round(max(0.0, free - config.min_free_mb * 2**20) / bytes_per_hour, 1)
+
+
 def info(folders: Dict[str, str]) -> dict:
     config = Config.load()
     names = {os.path.basename(drive.device): drive.label for drive in list_usb_drives(config)}
-    bytes_per_hour = (config.bitrate + (config.audio_bitrate if config.audio_enabled else 0)) / 8 * 3600
     drives = []
     for device, folder in folders.items():
         try:
             free = shutil.disk_usage(folder).free
         except OSError:
             continue
-        hours = max(0.0, free - config.min_free_mb * 2**20) / bytes_per_hour
-        drives.append({"name": names.get(device) or device, "free": free, "hours": round(hours, 1)})
+        drives.append({"name": names.get(device) or device, "free": free, "hours": _hours(free, config)})
     return {**version(), "temperature": read_cpu_temp_c(), "drives": drives}
+
+
+def ready() -> dict:
+    """Everything that matters before a game. The app judges it, so only facts here."""
+    from tools import check_for_update
+
+    config = Config.load()
+    mounts, drives = _proc_mounts(), []
+    for drive in list_usb_drives(config):
+        mount = _mountpoint_of(drive.device, mounts)
+        try:
+            hours = _hours(shutil.disk_usage(mount).free, config) if mount else 0.0
+        except OSError:
+            hours = 0.0
+        name = drive.label or os.path.basename(drive.device)
+        drives.append({"name": name, "writable": bool(mount) and is_writable_dir(mount), "hours": hours})
+    report = recording_switch.read_report()
+    newer = None  # GitHub can't be reached
+    if check_for_update.git_fetch():
+        here, newest = check_for_update.git_rev_parse("HEAD"), check_for_update.git_rev_parse("@{u}")
+        newer = here != newest if here and newest else None
+    return {
+        **version(),
+        "newer": newer,
+        "recorder": report is not None,
+        "recording": bool(report and (report["recording"] or report["wanted"])),
+        "by_itself": config.auto_start and _run("systemctl", "is-enabled", "stereorec").stdout.strip() == "enabled",
+        "labels": list(config.usb_labels()),
+        "drives": drives,
+        "microphone": resolve_audio_device(config) is not None,
+        "temperature": read_cpu_temp_c(),
+        "throttled": read_throttled_flags(),
+        "clock": time.time(),
+    }
 
 
 def update() -> dict:

@@ -38,7 +38,7 @@ class DeviceTest(unittest.TestCase):
             mock.patch.object(device_commands.subprocess, "run", self.run_command),
             mock.patch.object(check_for_update, "git_fetch", lambda: True),
             mock.patch.object(check_for_update, "git_rev_parse", lambda ref: self.head if ref == "HEAD" else self.newest),
-            mock.patch.object(Config, "load", lambda: Config(fallback_log_dir=self.dir)),
+            mock.patch.object(Config, "load", lambda: Config(fallback_log_dir=self.dir, backup_usb_label="STEREOBAK")),
             mock.patch.object(device_commands, "list_usb_drives", lambda config: []),
             mock.patch.object(copy_videos, "drive_folders", lambda: {"sda1": self.dir}),
         ):
@@ -102,6 +102,31 @@ class DeviceTest(unittest.TestCase):
             code, answer, _ = self.ask("info")
         self.assertEqual((code, answer["version"], answer["temperature"]), (0, "old", None))
         self.assertEqual(answer["drives"], [{"name": "sda1", "free": 60e9, "hours": 10.8}])
+
+    def test_ready(self):
+        drives = [mock.Mock(device="/dev/sda1", label="STEREOREC"), mock.Mock(device="/dev/sdb1", label="")]
+        with mock.patch.multiple(
+            device_commands,
+            list_usb_drives=lambda config: drives,
+            _mountpoint_of=lambda device, mounts: self.dir if device == "/dev/sda1" else None,
+            _proc_mounts=lambda: [],
+            resolve_audio_device=lambda config: None,
+            read_throttled_flags=lambda: "0x50000",
+        ), mock.patch.object(device_commands.shutil, "disk_usage", return_value=mock.Mock(free=60e9)):
+            code, answer, _ = self.ask("ready")
+            self.assertEqual((code, answer["newer"], answer["by_itself"]), (0, False, False))  # is-enabled said "log line"
+            self.newest = "new"
+            self.assertTrue(self.ask("ready")[1]["newer"])
+            with mock.patch.object(check_for_update, "git_fetch", lambda: False):
+                self.assertIsNone(self.ask("ready")[1]["newer"])
+        self.assertEqual(answer["labels"], ["STEREOREC", "STEREOBAK"])
+        self.assertEqual(answer["drives"], [
+            {"name": "STEREOREC", "writable": True, "hours": 10.8}, {"name": "sdb1", "writable": False, "hours": 0.0},
+        ])
+        self.assertEqual((answer["recorder"], answer["recording"], answer["microphone"]), (True, False, False))
+        self.assertEqual(answer["throttled"], "0x50000")
+        self.assertFalse([line for line in self.ran if not line.startswith(("git", "systemctl is-enabled"))])
+        self.assertEqual(os.listdir(self.dir), ["report.json"])  # nothing is left on the drive
 
     def test_passwords(self):
         self.assertIn("isn't set up", self.ask("passwords")[2])

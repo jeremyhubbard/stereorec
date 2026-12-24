@@ -662,6 +662,9 @@ and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
   drive is needed. If anything goes wrong, or the computer or the network disappears, it just stops
   and the computer keeps what it has. After a dropped network the recorder stays off, and doesn't
   start by itself, until it has seen a network again or the Pi restarts.
+* **`ready`** answers whether everything is fine for a game: drives, microphone, power, temperature,
+  software. It only looks, apart from a tiny file per drive to see if it can be written to, which it
+  deletes again. The app adds a short recording straight to the computer.
 * **Other commands:** `info`, `update` (now, instead of waiting for the timer), `restart`, `off`,
   `passwords` (of the live view) and `logs`. While it's recording, `update`, `restart` and `off` refuse.
 * **Deleting needs a copy.** The tool deletes a recording only after comparing every video with the

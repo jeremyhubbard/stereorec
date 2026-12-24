@@ -170,3 +170,22 @@ app saves it. Nothing is written to the USB drives, and none has to be plugged i
 
 It tests the lenses, picture, sound, frame rate and heat. It doesn't test the USB drives: that still
 needs a normal recording. The camera can hold about 90 seconds of video during a network hiccup.
+
+## 7. Tests section in the desktop app
+
+A separate "Tests" tab, to show that the system is robust. Every result is kept, so versions and
+enclosures can be compared.
+
+- [x] Check a recording: length, frame rate, gaps, damaged pictures, sound, both lenses.
+- [x] Ready for the game?: drives, space, microphone, power, temperature, software, and a short test
+      recording of both lenses and the sound. Built 2026-12-23.
+- [ ] Try "Ready for the game?" on the real camera.
+- [ ] Field rehearsal: the app says when to unplug the cable, switch on, wait and plug in again, then
+      checks the recording that the camera made by itself.
+- [ ] Endurance test: record for a full game, with graphs of temperature, frame rate and how far the
+      drive is behind.
+- [ ] Drive test: speed and pauses of both drives, and pull out the main drive to see the backup take
+      over (`tools/hardware_test.py` already measures the speed).
+- [ ] Lens check: a large live picture with the sharpness of each lens, and whether the enclosure is in
+      view.
+- [ ] Recovery test: crash the recorder on purpose, and check that it restarts and goes on recording.
