@@ -80,10 +80,11 @@ class LedManager:
         if self._strip is None:
             return
         colors = self.config.led_state_colors
-        if state == State.RECORDING and on_backup_drive and "RECORDING_BACKUP" in colors:
-            color = colors["RECORDING_BACKUP"]
-        else:
-            color = colors.get(state.name, (0, 0, 0))
+        color = colors.get(state.name, (0, 0, 0))
+        if state == State.RECORDING and on_backup_drive:
+            # A config.json from before this color existed doesn't have it. It must not look like a
+            # normal recording then: raspberry, as bright as that one.
+            color = colors.get("RECORDING_BACKUP", (max(color), 0, max(color) // 3))
         self._set_pixel(STATE_PIXEL_INDEX, color)
 
     def set_thermal_zone(self, zone: str) -> None:

@@ -209,10 +209,16 @@ enclosures can be compared.
 - [x] Try the drive test with the real camera (2026-12-23): both drives are fast enough (STEREOREC 5 MB/s,
       STEREOBAK 12, the video needs 1.6), and the camera went on with STEREOBAK about 5 s after the pull.
 - [x] Found by that test: a pulled drive that the desktop had mounted didn't work again after plugging it
-      back in. Fixed. The LED is now white while recording on the backup, instead of purple-red.
-- [ ] Pull out the main drive once more with the fix: it has to work again within a minute.
-- [ ] Find out why STEREOBAK disappeared for 2 seconds at 22:47:01, while STEREOREC was plugged back in.
-      The app's "Save the camera's logs..." now includes the kernel's messages about USB.
+      back in. Fixed, and tried again the same evening: it works again within seconds.
+- [x] Found by that test: the LED stayed plain red on the backup drive, because the camera's own
+      `config.json` has a list of colors without one for that. It's now raspberry (purple-red) in that case.
+- [ ] Pull out the main drive once more and look at the LED: is raspberry different enough from red?
+      If not: white.
+- [x] A pulled drive loses the newest video, because the kernel holds up to about 30 s back (2026-12-23: 22 s
+      of 44 lost, and in the second test all 42 s). Decided: leave it for now. The app's test now records for
+      90 s first, so there's always something on the drive to check.
+- [ ] Plugging STEREOREC in makes STEREOBAK disappear for 1 to 2 seconds (twice on 2026-12-23, the voltage
+      warning stayed off). Only matters if it happens during a recording on STEREOBAK.
 - [ ] Lens check: a large live picture with the sharpness of each lens, and whether the enclosure is in
       view.
 - [ ] Recovery test: crash the recorder on purpose, and check that it restarts and goes on recording.

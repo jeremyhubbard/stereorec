@@ -507,6 +507,19 @@ class LedTest(unittest.TestCase):
         self.assertEqual(self.shown, [(0, 0, 0)] * 2)
         self.assertIsNone(self.user)
 
+    def test_recording_on_the_backup_never_looks_like_a_normal_recording(self):
+        manager, _, _ = self.process("recorder")
+        manager.set_state(State.RECORDING, on_backup_drive=True)
+        self.assertEqual(self.shown[0], (60, 0, 20))
+        # As in a config.json from before that color existed.
+        manager.config.led_state_colors = {"IDLE": (0, 255, 0), "RECORDING": (255, 0, 0)}
+        manager.set_state(State.RECORDING, on_backup_drive=True)
+        self.assertEqual(self.shown[0], (255, 0, 85))
+        manager.set_state(State.RECORDING)
+        self.assertEqual(self.shown[0], (255, 0, 0))
+        manager.set_state(State.IDLE, on_backup_drive=True)
+        self.assertEqual(self.shown[0], (0, 255, 0))
+
     def test_no_update_after_closing(self):
         manager, _, modules = self.process("recorder")
         with modules:
