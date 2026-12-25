@@ -215,7 +215,7 @@ enclosures can be compared.
 - [x] Pull out the main drive once more (2026-12-23): everything fine. 1:27 on STEREOREC can be played, about
       16 s are missing, and the drive worked again afterwards.
 - [ ] LED color on the backup drive: the first raspberry looked magenta, so it now has much less blue. 20
-      (with red at 255) was still quite magenta, so now 5. Look again: is it different enough from both red and purple (the error color)?
+      and 5 (with red at 255) were still magenta, so now 1, the least there is. Look again: is it different enough from both red and purple (the error color)?
 - [x] A pulled drive loses the newest video, because the kernel holds up to about 30 s back (2026-12-23: 22 s
       of 44 lost, and in the second test all 42 s). Decided: leave it for now. The app's test now records for
       90 s first, so there's always something on the drive to check.
@@ -225,7 +225,20 @@ enclosures can be compared.
       drive again until it was replugged. It now recognizes each new connection.
 - [x] Found by the same test: "saved" was reported while the end of the video was still being written, so the
       dropout destroyed the file on STEREOBAK. It now waits until the video is really on the drive.
-- [ ] Run **Pull out a drive...** once more with both fixes.
+- [x] Run **Pull out a drive...** once more with both fixes (2026-12-23, 23:46): everything fine. About 19 s
+      are missing, and STEREOBAK was used again by itself after dropping out.
 - [ ] Lens check: a large live picture with the sharpness of each lens, and whether the enclosure is in
       view.
 - [ ] Recovery test: crash the recorder on purpose, and check that it restarts and goes on recording.
+
+## 8. Camera settings in the desktop app
+
+- [x] Color picker for the LEDs: a color for every state and error (starting, ready, recording, recording
+      on the backup drive, recovering, error, updating, and the two temperature warnings). The LED on the
+      camera shows a color as soon as it's picked, because it looks different there than on a screen.
+      Warn when two colors are hard to tell apart. Built 2026-12-23: **Camera...**, **More**, **LED colors...**
+- [ ] Try the color picker with the real camera, and choose the color for the backup drive with it.
+- [ ] Change the other settings in the camera's `config.json` from the app (idea, 2026-12-23). The camera only reads it when the
+      recorder starts, so "live" means (the LED colors don't need a restart): check the new values, keep a copy of the old file, save, and restart
+      the recorder, which takes a few seconds. Never while recording. Only offer settings that can't
+      stop the camera from working, and offer a way back to the old values.

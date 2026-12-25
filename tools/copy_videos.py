@@ -16,11 +16,16 @@
   ready                             everything that matters before a game, as JSON
   measure                           how the recording is doing right now, as JSON
   speed DRIVE                       write test data to a drive and delete it again; how fast it was, as JSON
+  colors                            the LED colors, as JSON
+  show-color NAME RED GREEN BLUE    try a color on the LED itself, for two minutes at most
+  show-color off                    end that
+  set-colors NAME=RED,GREEN,BLUE [...]
+                                    save LED colors in config.json and use them right away
   update                            install the newest version from GitHub now
   restart | off                     restart the Pi, or switch it off
   passwords                         the live view's network and passwords, as JSON
   logs                              what the camera logged, as JSON
-update, restart and off do nothing while it's recording.
+update, restart, off, show-color and set-colors do nothing while it's recording.
 
 On a network the start command is the only way to start a recording. Without one the camera records
 by itself, see stereorec/recording_switch.py.
@@ -352,10 +357,17 @@ def main(argv: List[str]) -> int:
         "off": lambda: device_commands.power("poweroff"),
         "passwords": device_commands.passwords,
         "logs": lambda: device_commands.logs(drive_folders()),
+        "colors": device_commands.colors,
     }
     answer = device.get(argv[0]) if len(argv) == 1 else None
     if len(argv) == 2 and argv[0] == "speed":
         answer = functools.partial(device_commands.speed, argv[1])
+    if argv == ["show-color", "off"]:
+        answer = device_commands.end_show_color
+    elif len(argv) == 5 and argv[0] == "show-color":
+        answer = functools.partial(device_commands.show_color, argv[1], argv[2:])
+    elif len(argv) >= 2 and argv[0] == "set-colors":
+        answer = functools.partial(device_commands.set_colors, argv[1:])
     if answer:
         try:
             print(json.dumps(answer()))
@@ -377,4 +389,6 @@ def main(argv: List[str]) -> int:
 
 
 if __name__ == "__main__":
+    # sudo passes on nothing. Without this, everything here would use the default settings.
+    os.environ.setdefault("STEREOREC_CONFIG", device_commands.CONFIG_FILE)
     sys.exit(main(sys.argv[1:]))

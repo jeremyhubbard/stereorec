@@ -186,7 +186,7 @@ class Config:
             "RECORDING": (60, 0, 0),
             # Recording, but on a backup drive (not the drive this session
             # started recording on). Raspberry: redder than ERROR's purple.
-            "RECORDING_BACKUP": (60, 0, 1),
+            "RECORDING_BACKUP": (60, 0, 5),
             "RECOVERING": (60, 60, 0),
             "ERROR": (60, 0, 60),
             "SHUTDOWN": (0, 0, 0),
@@ -246,6 +246,17 @@ class Config:
         if self.backup_usb_label and self.backup_usb_label != self.usb_label:
             return (self.usb_label, self.backup_usb_label)
         return (self.usb_label,)
+
+    def backup_color(self) -> Tuple[int, int, int]:
+        """The LED color while recording on a backup drive.
+
+        A config.json from before this color existed doesn't have it. It must not look like a normal
+        recording then: as bright as that one, with the least blue the LED can show. The strip
+        multiplies by the brightness and rounds down, so 1 could end up as nothing.
+        """
+        bright = max(self.led_state_colors.get("RECORDING", (0, 0, 0)))
+        blue = min(255, math.ceil(1 / self.led_brightness)) if self.led_brightness > 0 else 0
+        return self.led_state_colors.get("RECORDING_BACKUP", (bright, 0, blue))
 
     def _apply_json_overrides(self) -> None:
         path = os.environ.get("STEREOREC_CONFIG")

@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Dict, Optional
 
-from stereorec import logging_setup, recording_pause, recording_switch, sd_notify
+from stereorec import led_control, logging_setup, recording_pause, recording_switch, sd_notify
 from stereorec.camera_manager import CameraManager
 from stereorec.config import Config
 from stereorec.led_manager import LedManager
@@ -169,7 +169,15 @@ class RecorderApp:
         self._handle_faults()
         self._drive_state()
         self._report()
+        self._update_leds()
         self._pet_watchdog()
+
+    def _update_leds(self) -> None:
+        """What the app's color picker asks for. Never while recording: the LED has to be right then."""
+        if led_control.take_change():
+            logger.info("Using the new LED colors")
+            self.led_manager.use_colors(Config.load())
+        self.led_manager.try_color(None if self.recorder.is_recording else led_control.shown())
 
     def _handle_faults(self) -> None:
         with self._pending_lock:

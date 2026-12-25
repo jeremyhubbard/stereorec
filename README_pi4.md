@@ -209,6 +209,7 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── preview.py           # small pictures for the live view, only on request
 │   ├── live_view.py         # the live view page, a separate program
 │   ├── led_manager.py       # NeoPixel status LEDs (state + thermal indicator)
+│   ├── led_control.py       # colors that the app tries on the LEDs, or has changed
 │   ├── sd_notify.py         # systemd readiness + watchdog pings
 │   ├── logging_setup.py     # rotating logs (USB + RAM fallback)
 │   ├── tool_logs.py         # logging shared by the scripts in tools/
@@ -671,6 +672,9 @@ and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
 * **`speed`** measures one USB drive for the app's drive test: 128 MB as fast as it can, then 30 seconds
   at the pace of a recording, to see how long the drive pauses. It deletes its test data again, and
   refuses while something is recorded or copied.
+* **`colors`, `show-color` and `set-colors`** are for the app's color picker. A color that's tried shows
+  on the LED itself, for two minutes at most and never while recording. Saving changes only the LED colors
+  in `config.json`, keeps the file as it was as `config.json.old`, and needs no restart.
 * **Other commands:** `info`, `update` (now, instead of waiting for the timer), `restart`, `off`,
   `passwords` (of the live view) and `logs`. While it's recording, `update`, `restart` and `off` refuse.
 * **Deleting needs a copy.** The tool deletes a recording only after comparing every video with the
@@ -1406,7 +1410,7 @@ overrides in this order (later wins):
 | `led_count` | `2` | Pixel 0 = state, pixel 1 = thermal zone (thermal indicator needs `>= 2`). |
 | `led_brightness` | `0.2` | 0–1 brightness scale. |
 | `led_pixel_order` | `"GRB"` | Matches the wiring test's `led_test.py`. |
-| `led_state_colors` | see `config.py` | `{state_name: (r,g,b)}` — defaults: `BOOTING` blue, `IDLE` green, `RECORDING` red, `RECORDING_BACKUP` raspberry `(60,0,1)`, `RECOVERING` yellow, `ERROR` magenta, `SHUTDOWN` off. `RECORDING_BACKUP` shows while recording on a drive other than the one this session first recorded to, i.e. after a [failover](#backup-drive-failover); it's back to plain red once recording returns to that drive. Overriding this field replaces the whole map. A missing state shows as off, except `RECORDING_BACKUP`: that's then raspberry, as bright as your `RECORDING` color. |
+| `led_state_colors` | see `config.py` | `{state_name: (r,g,b)}` — defaults: `BOOTING` blue, `IDLE` green, `RECORDING` red, `RECORDING_BACKUP` raspberry `(60,0,5)`, `RECOVERING` yellow, `ERROR` magenta, `SHUTDOWN` off. `RECORDING_BACKUP` shows while recording on a drive other than the one this session first recorded to, i.e. after a [failover](#backup-drive-failover); it's back to plain red once recording returns to that drive. Overriding this field replaces the whole map. A missing state shows as off, except `RECORDING_BACKUP`: that's then as bright as your `RECORDING` color, with the least blue the LED can show. |
 | `led_thermal_colors` | see `config.py` | `{"normal"/"warning"/"danger": (r,g,b)}` — defaults: off / amber / red. |
 | `led_update_color` | `(0,60,60)` cyan | Pixel 0 color shown by `tools/check_for_update.py` while an update is in progress — see [Auto-updating over Ethernet](#auto-updating-over-ethernet). |
 

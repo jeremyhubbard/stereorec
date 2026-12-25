@@ -13,7 +13,7 @@ from unittest import mock
 
 from tests import fakes  # noqa: F401  must come before stereorec imports
 from stereorec import app as app_module
-from stereorec import network, recording_pause, recording_switch
+from stereorec import led_control, network, recording_pause, recording_switch
 from stereorec.config import Config
 from stereorec.states import State
 from tests import test_recovery
@@ -247,6 +247,22 @@ def patient_unlink(path, unlink=os.unlink):
             return unlink(path)
         except PermissionError:
             time.sleep(0.01)
+
+
+class ColorTest(SwitchCase):
+    def test_colors_are_only_tried_while_not_recording(self):
+        self.network = True
+        leds = self.app.led_manager = mock.Mock()
+        led_control.show(0, (1, 2, 3))
+        self.tick()
+        leds.try_color.assert_called_with((0, (1, 2, 3)))
+        recording_switch.turn_on()
+        self.assertTrue(self.tick())
+        leds.try_color.assert_called_with(None)
+        leds.use_colors.assert_not_called()
+        led_control.colors_changed()
+        self.tick(3)
+        leds.use_colors.assert_called_once()
 
 
 class CommandTest(SwitchCase):

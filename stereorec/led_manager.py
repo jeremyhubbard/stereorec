@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from typing import Dict, Optional, Tuple
 
 from stereorec.config import Config
 from stereorec.states import State
@@ -47,6 +48,10 @@ class LedManager:
         self._strip = None
         # The thermal thread and the main thread both set pixels.
         self._lock = threading.Lock()
+        self._colors: Dict[int, tuple] = {}  # what each pixel normally shows now
+        self._tried: Optional[Tuple[int, tuple]] = None  # shown on one of them instead, see try_color()
+        self._state: Optional[tuple] = None  # last arguments of set_state()
+        self._zone: Optional[str] = None
 
     def open(self) -> bool:
         if not self.config.led_enabled:
@@ -79,17 +84,16 @@ class LedManager:
     def set_state(self, state: State, on_backup_drive: bool = False) -> None:
         if self._strip is None:
             return
-        colors = self.config.led_state_colors
-        color = colors.get(state.name, (0, 0, 0))
+        self._state = (state, on_backup_drive)
+        color = self.config.led_state_colors.get(state.name, (0, 0, 0))
         if state == State.RECORDING and on_backup_drive:
-            # A config.json from before this color existed doesn't have it. It must not look like a
-            # normal recording then: raspberry, as bright as that one.
-            color = colors.get("RECORDING_BACKUP", (max(color), 0, round(max(color) * 5 / 255)))
+            color = self.config.backup_color()
         self._set_pixel(STATE_PIXEL_INDEX, color)
 
     def set_thermal_zone(self, zone: str) -> None:
         if self._strip is None or self.config.led_count < 2:
             return
+        self._zone = zone
         color = self.config.led_thermal_colors.get(zone, (0, 0, 0))
         self._set_pixel(THERMAL_PIXEL_INDEX, color)
 
@@ -103,15 +107,42 @@ class LedManager:
             return
         self._set_pixel(STATE_PIXEL_INDEX, self.config.led_update_color)
 
+    def try_color(self, wanted: Optional[Tuple[int, tuple]]) -> None:
+        """Show (pixel, color) instead of what that pixel normally shows. None ends it."""
+        with self._lock:
+            if self._strip is None or wanted == self._tried:
+                return
+            before, self._tried = self._tried, wanted
+            for index in {one[0] for one in (before, wanted) if one and 0 <= one[0] < self.config.led_count}:
+                self._draw(index)
+
+    def use_colors(self, config: Config) -> None:
+        """Take over the colors, and only those, of a config that was loaded again."""
+        self.config.led_state_colors = config.led_state_colors
+        self.config.led_thermal_colors = config.led_thermal_colors
+        self.config.led_update_color = config.led_update_color
+        if self._state is not None:
+            self.set_state(*self._state)
+        if self._zone is not None:
+            self.set_thermal_zone(self._zone)
+
     def _set_pixel(self, index: int, color) -> None:
         with self._lock:
             if self._strip is None:  # closed in the meantime
                 return
-            try:
-                self._strip[index] = tuple(color)
-                self._strip.show()
-            except Exception:
-                logger.exception("Failed to update LED pixel %d", index)
+            self._colors[index] = tuple(color)
+            self._draw(index)
+
+    def _draw(self, index: int) -> None:
+        """Call with the lock held."""
+        color = self._colors.get(index, (0, 0, 0))
+        if self._tried is not None and self._tried[0] == index:
+            color = tuple(self._tried[1])
+        try:
+            self._strip[index] = color
+            self._strip.show()
+        except Exception:
+            logger.exception("Failed to update LED pixel %d", index)
 
     def close(self) -> None:
         """Turn the LEDs off and let go of them, so another process can use them."""

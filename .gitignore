@@ -1,5 +1,6 @@
 # Site-specific config -- deployed once, never overwritten by an update pull.
 config.json
+config.json.old
 
 # Python
 __pycache__/

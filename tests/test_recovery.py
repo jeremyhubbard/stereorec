@@ -511,15 +511,42 @@ class LedTest(unittest.TestCase):
     def test_recording_on_the_backup_never_looks_like_a_normal_recording(self):
         manager, _, _ = self.process("recorder")
         manager.set_state(State.RECORDING, on_backup_drive=True)
-        self.assertEqual(self.shown[0], (60, 0, 1))
+        self.assertEqual(self.shown[0], (60, 0, 5))
         # As in a config.json from before that color existed.
         manager.config.led_state_colors = {"IDLE": (0, 255, 0), "RECORDING": (255, 0, 0)}
-        manager.set_state(State.RECORDING, on_backup_drive=True)
-        self.assertEqual(self.shown[0], (255, 0, 5))
+        for brightness, blue in ((1.0, 1), (0.2, 5), (0.3, 4)):
+            manager.config.led_brightness = brightness
+            manager.set_state(State.RECORDING, on_backup_drive=True)
+            self.assertEqual(self.shown[0], (255, 0, blue))
+            self.assertEqual(int(blue * brightness), 1)  # what the strip makes of it
         manager.set_state(State.RECORDING)
         self.assertEqual(self.shown[0], (255, 0, 0))
         manager.set_state(State.IDLE, on_backup_drive=True)
         self.assertEqual(self.shown[0], (0, 255, 0))
+
+    def test_trying_and_changing_colors(self):
+        manager, _, modules = self.process("recorder")
+        manager.set_state(State.RECORDING, on_backup_drive=True)
+        manager.set_thermal_zone("warning")
+        normal = list(self.shown)
+        manager.try_color((0, (1, 2, 3)))
+        self.assertEqual(self.shown, [(1, 2, 3), normal[1]])
+        manager.set_thermal_zone("danger")
+        manager.set_state(State.IDLE)
+        self.assertEqual(self.shown, [(1, 2, 3), (60, 0, 0)])  # still that color
+        manager.try_color((1, (4, 5, 6)))
+        self.assertEqual(self.shown, [(0, 60, 0), (4, 5, 6)])
+        manager.try_color((7, (4, 5, 6)))  # there's no such LED
+        manager.try_color(None)
+        self.assertEqual(self.shown, [(0, 60, 0), (60, 0, 0)])
+        new = Config(led_state_colors={"IDLE": (0, 9, 0)}, led_thermal_colors={"danger": (9, 0, 0)}, led_brightness=0.7)
+        manager.use_colors(new)
+        self.assertEqual(self.shown, [(0, 9, 0), (9, 0, 0)])
+        self.assertEqual(manager.config.led_brightness, 0.2)  # the strip was made with that
+        with modules:
+            manager.close()
+        manager.try_color((0, (1, 2, 3)))
+        self.assertEqual(self.shown, [(0, 0, 0)] * 2)
 
     def test_no_update_after_closing(self):
         manager, _, modules = self.process("recorder")

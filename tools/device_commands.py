@@ -6,19 +6,22 @@ Each returns what to answer (as JSON), or raises Refused with a message for the 
 from __future__ import annotations
 
 import glob
+import json
 import os
+import re
 import shutil
 import subprocess
 import time
 from typing import Dict, List
 
-from stereorec import recording_pause, recording_switch
+from stereorec import led_control, recording_pause, recording_switch
 from stereorec.audio import resolve_audio_device
 from stereorec.config import Config
 from stereorec.usb_manager import _mountpoint_of, _proc_mounts, list_usb_drives
-from stereorec.util import free_space_mb, is_writable_dir, read_cpu_temp_c, read_throttled_flags
+from stereorec.util import atomic_write_bytes, free_space_mb, is_writable_dir, read_cpu_temp_c, read_throttled_flags
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_FILE = os.path.join(REPO_DIR, "config.json")
 UPDATE_UNIT = "stereorec-update.service"
 UPDATE_LOG = "stereorec-update.log"
 # As long as systemd gives the update itself.
@@ -32,6 +35,13 @@ _LOG_BYTES = 1024 * 1024  # of each log, the newest part
 # The speed test of a drive: this much flat out, then this long at the pace of a recording.
 _SPEED_MB = 128
 _SPEED_S = 30.0
+# What the app calls a color: (setting, name in it, which LED)
+_COLORS = {
+    **{name: ("led_state_colors", name, 0) for name in ("BOOTING", "IDLE", "RECORDING", "RECORDING_BACKUP", "RECOVERING", "ERROR")},
+    "UPDATING": ("led_update_color", None, 0),
+    "TEMP_WARNING": ("led_thermal_colors", "warning", 1),
+    "TEMP_DANGER": ("led_thermal_colors", "danger", 1),
+}
 
 
 class Refused(Exception):
@@ -207,6 +217,94 @@ def passwords() -> dict:
         "network": ssid, "wifi_password": wifi_password,
         "page": f"http://{live_view_network.ADDRESS}", "page_password": page_password,
     }
+
+
+def colors() -> dict:
+    """The LED colors the camera uses now, whether they come from config.json or not."""
+    config = Config.load()
+    values = {}
+    for name, (setting, key, _) in _COLORS.items():
+        value = getattr(config, setting)
+        values[name] = list(config.backup_color() if name == "RECORDING_BACKUP" else value.get(key, (0, 0, 0)) if key else value)
+    return {"enabled": config.led_enabled, "leds": config.led_count, "colors": values}
+
+
+def _color(name: str, parts: List[str]) -> List[int]:
+    if name not in _COLORS:
+        raise Refused(f"The camera doesn't know the LED color {name}.")
+    if len(parts) != 3 or not all(part.isascii() and part.isdecimal() and int(part) <= 255 for part in parts):
+        raise Refused("A color is three numbers from 0 to 255.")
+    return [int(part) for part in parts]
+
+
+def show_color(name: str, parts: List[str]) -> dict:
+    color = _color(name, parts)
+    _refuse_while_recording()
+    if recording_switch.read_report() is None:
+        raise Refused("The recorder doesn't answer, so it can't show colors.")
+    config, pixel = Config.load(), _COLORS[name][2]
+    if not config.led_enabled or pixel >= config.led_count:
+        raise Refused("This LED is turned off in the camera's settings.")
+    led_control.show(pixel, tuple(color))
+    return {}
+
+
+def end_show_color() -> dict:
+    led_control.end_show()
+    return {}
+
+
+def set_colors(items: List[str]) -> dict:
+    """Change only these colors in config.json. The file as it was stays next to it, as config.json.old."""
+    new = {}
+    for item in items:
+        name, _, value = item.partition("=")
+        new[name] = _color(name, value.split(","))
+    _refuse_while_recording()
+    path, config = os.environ.get("STEREOREC_CONFIG") or CONFIG_FILE, Config.load()
+    try:
+        with open(path, "rb") as fh:
+            old = fh.read()
+        settings = json.loads(old)
+        if not isinstance(settings, dict):
+            raise ValueError
+    except FileNotFoundError:
+        old, settings = None, {}
+    except ValueError:
+        raise Refused("The camera's config.json has a mistake in it, so nothing was changed. Correct it first.") from None
+    except OSError as exc:
+        raise Refused(f"The camera's config.json can't be read: {exc.strerror or exc}") from None
+    # A map in the file replaces the whole default one, so it has to be complete.
+    maps = {setting: {k: list(v) for k, v in getattr(config, setting).items()} for setting, key, _ in _COLORS.values() if key}
+    for name, color in new.items():
+        setting, key, _ = _COLORS[name]
+        if key:
+            maps[setting][key] = color
+        settings[setting] = maps[setting] if key else color
+    text = json.dumps(settings, indent=2, ensure_ascii=False)
+    # Lists of numbers on one line, as people write them. A text can't match: it has no line breaks.
+    text = re.sub(r"\[\n[\d\s,]*\]", lambda found: "[" + " ".join(found.group()[1:-1].split()) + "]", text)
+    try:
+        if old is not None:
+            _replace(path + ".old", old, path)
+        _replace(path, (text + "\n").encode("utf-8"), path)
+    except OSError as exc:
+        raise Refused(f"The colors can't be saved: {exc.strerror or exc}") from None
+    led_control.end_show()
+    led_control.colors_changed()
+    return {}
+
+
+def _replace(path: str, content: bytes, like: str) -> None:
+    """Write a file in one go, with the owner and permissions of the file ``like``."""
+    try:
+        was = os.stat(like)
+    except FileNotFoundError:
+        was = None
+    atomic_write_bytes(path, content)
+    os.chmod(path, was.st_mode & 0o777 if was else 0o644)
+    if was and hasattr(os, "chown"):
+        os.chown(path, was.st_uid, was.st_gid)
 
 
 def _tail(path: str) -> str:
