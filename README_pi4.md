@@ -1713,3 +1713,7 @@ footage. Worth deciding explicitly rather than adopting by default.
   [Auto-updating over Ethernet](#auto-updating-over-ethernet). This is only safe under this
   build's explicit assumption that ethernet is connected during development, not during an
   unattended field recording; disable the timer before any deployment where that might not hold.
+
+## License
+
+Copyright 2026 jeremyhubbard. Licensed under the [Apache License 2.0](LICENSE).
