@@ -13,7 +13,7 @@
   "min_free_mb": 1024,
 
   "led_enabled": true,
-  "led_gpio_pin": 18,
+  "led_gpio_pin": 21,
   "led_count": 2,
 
   "temp_warning_c": 70.0,

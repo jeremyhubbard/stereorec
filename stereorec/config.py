@@ -175,7 +175,7 @@ class Config:
 
     # Status LEDs
     led_enabled: bool = False
-    led_gpio_pin: int = 18
+    led_gpio_pin: int = 21  # not 12, 13, 18 or 19: the fans use that PWM hardware
     led_count: int = 2
     led_brightness: float = 0.2
     led_pixel_order: str = "GRB"

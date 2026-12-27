@@ -3,7 +3,7 @@
 
 Optional hardware: wire a momentary button between the configured GPIO pin
 (default GPIO17 / physical pin 11 -- free on this build: GPIO3 is the shutdown
-button, GPIO18 is the NeoPixel data line) and GND.
+button, GPIO21 is the NeoPixel data line) and GND.
 
 Runs as its own long-lived systemd service
 (systemd/stereorec-update-button.service) since it just watches a pin for the

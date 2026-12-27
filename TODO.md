@@ -10,6 +10,15 @@ Planned work, in order. Each item is evaluated before anything is built.
       the last 57. It stayed below 80 °C, where recording stops, but the peak wasn't logged.
 - [ ] Heat outside: compare the logged temperatures as summer approaches. The Pi has heatsinks, and
       there are mounts for a small fan. Add it if the CPU gets close to 80 °C.
+- [ ] Two PWM fans in the enclosure (GeeekPi/52Pi F-0011, 5 V, three wires), one low blowing in and
+      one high blowing out. When they arrive:
+      1. Connect the fans and change `config.txt`: see the top of `tools/fan_test.py`. The LED wire
+         is already on GPIO21, and the LED works there (2026-12-27).
+      2. Run `tools/fan_test.py`. It finds the PWM frequency and the lowest speed that starts them.
+      3. Build the control into `thermal_manager.py` with those numbers: from about 50 °C up to full
+         speed at 70 °C, and full speed when the recorder starts, stops or can't read the temperature.
+      4. Check a recording for fan noise, then compare an endurance test in the enclosure with and
+         without the fans.
 - [x] Clock fix: restart the Pi with the internet connected and record. When the clock is corrected,
       a new file starts right away and sound and picture match, but about 7 s is still missing
       between the two files (2026-12-22). Only happens when the Pi gets internet after power-up.

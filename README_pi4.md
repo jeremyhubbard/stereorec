@@ -217,6 +217,7 @@ stereorec/                       # /opt/stereorec on the Pi
 ├── tools/
 │   ├── correct_aspect.py       # offline anamorphic aspect-ratio correction
 │   ├── check_for_update.py     # git fetch/pull + restart, see Auto-updating over Ethernet
+│   ├── fan_test.py             # finds the PWM frequency and lowest speed of the enclosure fans
 │   ├── update_button_watcher.py  # optional GPIO button -> on-demand update check
 │   ├── log_failure_report.py   # crash diagnostics bundle, see Diagnosing watchdog/crash restarts
 │   ├── check_service_health.py # periodic "is stereorec still running" check, see same section
@@ -336,32 +337,33 @@ sudo usermod -aG video "$USER"     # then log out/in
 > below first, using the standalone `led_test.py` to confirm the wiring independently of the
 > recorder, then move on to **7b** to verify the integrated indicator.
 
-On the Pi 4 the standard Adafruit method works using hardware PWM/DMA on **GPIO18**:
+On the Pi 4 the standard Adafruit method works using the PCM hardware and DMA on **GPIO21**:
 ```bash
 source ~/stereorec-venv/bin/activate
 pip install adafruit-blinka adafruit-circuitpython-neopixel rpi_ws281x
 sudo usermod -aG gpio "$USER"          # then log out/in
 ```
-Wire the LED **DIN** to **GPIO18 (physical pin 12)**, share ground with the Pi, and power the
+Wire the LED **DIN** to **GPIO21 (physical pin 40)**, share ground with the Pi, and power the
 strip from a suitable **5V** supply (for anything beyond a few LEDs, level-shift the 3.3V data
-line up to 5V). Test — the `rpi_ws281x` PWM/DMA backend **requires root**:
+line up to 5V). Test — the `rpi_ws281x` DMA backend **requires root**:
 ```python
 # led_test.py
 import board, neopixel
-pixels = neopixel.NeoPixel(board.D18, 2, pixel_order=neopixel.GRB, auto_write=True)
+pixels = neopixel.NeoPixel(board.D21, 2, pixel_order=neopixel.GRB, auto_write=True)
 pixels.fill((0, 40, 0))     # dim green
 ```
 ```bash
 sudo ~/stereorec-venv/bin/python led_test.py
 ```
 (`2` above matches the recorder's default `led_count`; use your actual strip length if
-different.) Note: GPIO18 is also the PWM audio line — if onboard audio is enabled it can
-conflict; set `dtparam=audio=off` in `/boot/firmware/config.txt` if the LEDs misbehave.
+different.) Note: don't use GPIO12, 13, 18 or 19 for the LEDs. They share the PWM
+hardware that the enclosure fans need (see `tools/fan_test.py`). An older build with the LEDs on GPIO18
+keeps working without fans, as long as its `config.json` says `"led_gpio_pin": 18`.
 
 ### 7b. Verify the integrated status indicator
 With the wiring confirmed above, enable it in the recorder itself:
 ```json
-{ "led_enabled": true, "led_gpio_pin": 18, "led_count": 2 }
+{ "led_enabled": true, "led_gpio_pin": 21, "led_count": 2 }
 ```
 Then run the app **as root** (same requirement as `led_test.py`, and the default for the
 systemd service — see [Installation](#installation-raspberry-pi-4-raspberry-pi-os-bookworm-or-trixie)):
@@ -410,7 +412,7 @@ sudo /opt/stereorec/venv/bin/pip install -r requirements.txt
 
 # 5) Install and enable the service. Point ExecStart at the venv python if using one:
 #    edit systemd/stereorec.service -> ExecStart=/opt/stereorec/venv/bin/python -m stereorec
-#    No User= is set, so it runs as root by default (needed for the NeoPixel PWM/DMA
+#    No User= is set, so it runs as root by default (needed for the NeoPixel DMA
 #    backend and for camera/GPIO access); its RuntimeDirectory=stereorec line creates
 #    /run/stereorec (tmpfs) automatically for the RAM fallback_log_dir default -- no
 #    manual log-directory setup needed.
@@ -752,7 +754,7 @@ sudo systemctl start stereorec-update.service    # runs one check immediately
 or wire an optional momentary button between **GPIO17 (physical pin 11)** and **GND**, and
 enable `stereorec-update-button.service` (Installation step 7) — pressing it runs the same
 on-demand check via `tools/update_button_watcher.py`. GPIO17 is free on this build (GPIO3 is
-the shutdown button, GPIO18 is the LED data line); override the pin with
+the shutdown button, GPIO21 is the LED data line); override the pin with
 `STEREOREC_UPDATE_BUTTON_PIN` if it's needed for something else.
 
 **Checking status:**
@@ -1406,7 +1408,7 @@ overrides in this order (later wins):
 | Field | Default | Purpose |
 |---|---|---|
 | `led_enabled` | `false` | Drive the NeoPixel strip as a live state/thermal indicator. |
-| `led_gpio_pin` | `18` | BCM GPIO pin (`board.D<pin>`). |
+| `led_gpio_pin` | `21` | BCM GPIO pin (`board.D<pin>`). Not 12, 13, 18 or 19 if there are fans. |
 | `led_count` | `2` | Pixel 0 = state, pixel 1 = thermal zone (thermal indicator needs `>= 2`). |
 | `led_brightness` | `0.2` | 0–1 brightness scale. |
 | `led_pixel_order` | `"GRB"` | Matches the wiring test's `led_test.py`. |
@@ -1700,7 +1702,7 @@ footage. Worth deciding explicitly rather than adopting by default.
 * **New session per boot,** and per recording that starts after a break. `session_id` is the time of
   that, so each creates a fresh session folder; previous sessions are left intact, never resumed into.
 * **Runs as root.** The systemd unit has no `User=` directive, so the service runs as root —
-  required for the NeoPixel `rpi_ws281x` PWM/DMA backend and for reliable camera/GPIO access.
+  required for the NeoPixel `rpi_ws281x` DMA backend and for reliable camera/GPIO access.
 * **Anamorphic capture.** The recorder writes the ArduChip frame shrunk to `1920×1080`, without
   live aspect-ratio correction; see *Getting each eye undistorted* and `tools/correct_aspect.py`
   if the footage needs to be un-squeezed afterward.
