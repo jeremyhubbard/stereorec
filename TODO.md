@@ -248,3 +248,29 @@ enclosures can be compared.
       recorder starts, so "live" means (the LED colors don't need a restart): check the new values, keep a copy of the old file, save, and restart
       the recorder, which takes a few seconds. Never while recording. Only offer settings that can't
       stop the camera from working, and offer a way back to the old values.
+
+## 9. Make the desktop app simpler to use
+
+Wanted (2026-12-28): simple enough for someone who isn't very technical.
+
+- [ ] Improve the look and layout of the app. Start by listing what's confusing now, and decide on the new
+      layout before building it.
+- [ ] Combine **Copy selected** and **Delete from the camera...** into one button: copy the games, check the
+      copies, then delete them from the camera. It still asks before deleting, and still deletes only what's
+      exactly the same on the computer. Decide how to copy without deleting, and how to delete games that
+      were copied earlier.
+- [ ] Easy calibration. Now you have to select a game, click **New calibration...**, type a name and the second of
+      a good moment, and judge the preview. To evaluate: choose the moment by looking at the video, or let
+      the app find a good one, and fill in the name by itself.
+- [ ] Make a real program (`.exe`) of the app, instead of starting it with `Soccer Video.bat`. To evaluate: what
+      goes into it. Stitching and measuring use a separate, large Python environment (PyTorch), and the app also
+      needs ffmpeg.
+- [ ] Look for other ways to simplify.
+
+Ideas for the last one, not decided:
+
+- Choose the calibration that fits a recording automatically, and say so when a new one is needed.
+- One button that copies, stitches and measures, and stops only when it needs an answer (see section 5).
+- Always show the next step for the selected game, and hide what can't be used yet.
+- Move what's rarely needed out of the way.
+- Let someone who has never used the app try it, and note where they get stuck.
