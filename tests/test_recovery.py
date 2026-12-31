@@ -488,7 +488,7 @@ class LedTest(unittest.TestCase):
         modules = {n: types.ModuleType(n) for n in names}
         modules[module] = mock.Mock(neopixel_cleanup=cleanup)
         manager = led_manager.LedManager(Config())
-        manager._strip = Strip([(0, 0, 0)] * 2)
+        manager._strip = Strip([(0, 0, 0)] * 3)
         return manager, cleanup, mock.patch.dict(sys.modules, modules)
 
     def test_updater_exit_does_not_switch_off_the_recorders_leds(self):
@@ -497,7 +497,7 @@ class LedTest(unittest.TestCase):
         updater.set_updating()
         with updater_modules:
             updater.close()
-        self.assertEqual(self.shown, [(0, 0, 0)] * 2)
+        self.assertEqual(self.shown, [(0, 0, 0)] * 3)
         recorder.set_state(State.RECORDING)
         updater_exit()
         recorder.set_thermal_zone("warning")
@@ -505,7 +505,7 @@ class LedTest(unittest.TestCase):
         with recorder_modules:
             recorder.close()
             recorder.close()
-        self.assertEqual(self.shown, [(0, 0, 0)] * 2)
+        self.assertEqual(self.shown, [(0, 0, 0)] * 3)
         self.assertIsNone(self.user)
 
     def test_recording_on_the_backup_never_looks_like_a_normal_recording(self):
@@ -527,40 +527,95 @@ class LedTest(unittest.TestCase):
     def test_trying_and_changing_colors(self):
         manager, _, modules = self.process("recorder")
         manager.set_state(State.RECORDING, on_backup_drive=True)
-        manager.set_thermal_zone("warning")
-        normal = list(self.shown)
-        manager.try_color((0, (1, 2, 3)))
-        self.assertEqual(self.shown, [(1, 2, 3), normal[1]])
-        manager.set_thermal_zone("danger")
+        manager.try_color((1, 2, 3))
+        self.assertEqual(self.shown, [(1, 2, 3)] * 3)
         manager.set_state(State.IDLE)
-        self.assertEqual(self.shown, [(1, 2, 3), (60, 0, 0)])  # still that color
-        manager.try_color((1, (4, 5, 6)))
-        self.assertEqual(self.shown, [(0, 60, 0), (4, 5, 6)])
-        manager.try_color((7, (4, 5, 6)))  # there's no such LED
+        self.assertEqual(self.shown, [(1, 2, 3)] * 3)  # still that color
         manager.try_color(None)
-        self.assertEqual(self.shown, [(0, 60, 0), (60, 0, 0)])
+        self.assertEqual(self.shown, [(0, 60, 0)] * 3)
         new = Config(led_state_colors={"IDLE": (0, 9, 0)}, led_thermal_colors={"danger": (9, 0, 0)}, led_brightness=0.7)
         manager.use_colors(new)
-        self.assertEqual(self.shown, [(0, 9, 0), (9, 0, 0)])
+        self.assertEqual(self.shown, [(0, 9, 0)] * 3)
+        with mock.patch.object(led_manager, "BLINK_INTERVAL_S", 60):
+            manager.set_thermal_zone("danger")
+        self.assertEqual(self.shown, [(9, 0, 0)] * 3)
         self.assertEqual(manager.config.led_brightness, 0.2)  # the strip was made with that
         with modules:
             manager.close()
-        manager.try_color((0, (1, 2, 3)))
-        self.assertEqual(self.shown, [(0, 0, 0)] * 2)
+        manager.try_color((1, 2, 3))
+        self.assertEqual(self.shown, [(0, 0, 0)] * 3)
+
+    def until_shown(self, *colors):
+        end = time.monotonic() + 5
+        while self.shown != list(colors):
+            self.assertLess(time.monotonic(), end, f"{self.shown} instead of {colors}")
+            time.sleep(0.001)
+
+    def test_too_hot(self):
+        manager, _, modules = self.process("recorder")
+        amber, red, green, off = (60, 40, 0), (60, 0, 0), (0, 60, 0), (0, 0, 0)
+        manager.set_state(State.RECORDING)
+        manager.set_thermal_zone("warning")
+        self.assertEqual(self.shown, [red, amber, red])
+        manager.try_color((1, 2, 3))
+        self.assertEqual(self.shown, [(1, 2, 3)] * 3)
+        manager.try_color(None)
+        self.assertEqual(self.shown, [red, amber, red])
+        manager.set_thermal_zone("normal")
+        self.assertEqual(self.shown, [red] * 3)
+        manager.set_thermal_zone("warning")
+        with mock.patch.object(led_manager, "BLINK_INTERVAL_S", 0.02):
+            manager.set_thermal_zone("danger")
+            for _ in range(2):
+                self.until_shown(amber, off, amber)
+                self.until_shown(amber, amber, amber)
+            manager.set_state(State.IDLE)  # doesn't show until it has cooled down
+            self.until_shown(amber, off, amber)
+            manager.try_color((1, 2, 3))
+            self.assertEqual(self.shown, [(1, 2, 3)] * 3)
+            manager.try_color(None)
+            blinking = manager._stop_blinking
+            manager.set_thermal_zone("warning")
+            self.assertEqual(self.shown, [green, amber, green])
+            self.assertTrue(blinking.is_set())
+            time.sleep(0.1)
+            self.assertEqual(self.shown, [green, amber, green])  # steady
+            manager.set_thermal_zone("danger")
+            self.until_shown(amber, off, amber)
+            with modules:
+                manager.close()
+            time.sleep(0.1)
+        self.assertEqual(self.shown, [off] * 3)
+        self.assertIsNone(self.user)  # blinking on would hang the next process
+
+    def test_too_hot_is_never_dark_and_failures_are_logged_once(self):
+        manager, _, modules = self.process("recorder")
+        manager.config.led_thermal_colors = {"normal": (1, 1, 1)}
+        with mock.patch.object(led_manager, "BLINK_INTERVAL_S", 0.01):
+            manager.set_thermal_zone("danger")
+            self.until_shown((60, 40, 0), (0, 0, 0), (60, 40, 0))
+            with mock.patch.object(manager._strip, "show", side_effect=OSError, create=True) as show:
+                with mock.patch.object(led_manager.logger, "exception") as logged:
+                    time.sleep(0.2)
+            self.assertGreater(show.call_count, 2)
+            logged.assert_called_once()
+            with modules:
+                manager.close()
 
     def test_no_update_after_closing(self):
         manager, _, modules = self.process("recorder")
         with modules:
             manager.close()
         manager.set_thermal_zone("warning")
-        manager._set_pixel(1, (1, 1, 1))  # was already past the first check
+        manager.set_thermal_zone("danger")
+        manager._set_color((1, 1, 1))  # was already past the first check
         self.assertIsNone(self.user)
 
     def test_closes_without_the_driver(self):
         manager, _, _ = self.process("recorder")
         with mock.patch.dict(sys.modules, {"adafruit_blinka": None}):
             manager.close()
-        self.assertEqual(self.shown, [(0, 0, 0)] * 2)
+        self.assertEqual(self.shown, [(0, 0, 0)] * 3)
 
 
 class FsckShutdownTest(unittest.TestCase):

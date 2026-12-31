@@ -1,4 +1,4 @@
-"""CPU temperature monitor: drives the thermal status LED and, in the danger
+"""CPU temperature monitor: has the LEDs show when it's hot and, in the danger
 zone, flags the orchestrator to safely stop recording before a thermal-throttle
 event can risk corrupting the encode. Also logs the temperatures regularly.
 """

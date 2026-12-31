@@ -14,7 +14,7 @@
 
   "led_enabled": true,
   "led_gpio_pin": 21,
-  "led_count": 2,
+  "led_count": 3,
 
   "temp_warning_c": 70.0,
   "temp_danger_c": 80.0,

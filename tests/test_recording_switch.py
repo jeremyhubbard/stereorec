@@ -253,9 +253,9 @@ class ColorTest(SwitchCase):
     def test_colors_are_only_tried_while_not_recording(self):
         self.network = True
         leds = self.app.led_manager = mock.Mock()
-        led_control.show(0, (1, 2, 3))
+        led_control.show((1, 2, 3))
         self.tick()
-        leds.try_color.assert_called_with((0, (1, 2, 3)))
+        leds.try_color.assert_called_with((1, 2, 3))
         recording_switch.turn_on()
         self.assertTrue(self.tick())
         leds.try_color.assert_called_with(None)

@@ -38,6 +38,7 @@ _NOT_NEGATIVE_FIELDS = {"min_free_mb", "low_space_warn_mb", "sensor_mode_index",
 _CHOICES = {"video_container": ("ts", "mp4")}
 
 _COLOR = Tuple[int, int, int]
+_AMBER = (60, 40, 0)
 
 
 def _env_bool(value: str) -> bool:
@@ -176,7 +177,7 @@ class Config:
     # Status LEDs
     led_enabled: bool = False
     led_gpio_pin: int = 21  # not 12, 13, 18 or 19: the fans use that PWM hardware
-    led_count: int = 2
+    led_count: int = 3
     led_brightness: float = 0.2
     led_pixel_order: str = "GRB"
     led_state_colors: Dict[str, Tuple[int, int, int]] = dataclasses.field(
@@ -194,9 +195,8 @@ class Config:
     )
     led_thermal_colors: Dict[str, Tuple[int, int, int]] = dataclasses.field(
         default_factory=lambda: {
-            "normal": (0, 0, 0),
-            "warning": (60, 40, 0),
-            "danger": (60, 0, 0),
+            "warning": _AMBER,  # only the second LED
+            "danger": _AMBER,  # all of them, and the second one blinks
         }
     )
     led_update_color: Tuple[int, int, int] = (0, 60, 60)
@@ -257,6 +257,10 @@ class Config:
         bright = max(self.led_state_colors.get("RECORDING", (0, 0, 0)))
         blue = min(255, math.ceil(1 / self.led_brightness)) if self.led_brightness > 0 else 0
         return self.led_state_colors.get("RECORDING_BACKUP", (bright, 0, blue))
+
+    def thermal_color(self, zone: str) -> Tuple[int, int, int]:
+        """The LED color for "warning" or "danger". Never off just because config.json leaves it out."""
+        return self.led_thermal_colors.get(zone, _AMBER)
 
     def _apply_json_overrides(self) -> None:
         path = os.environ.get("STEREOREC_CONFIG")

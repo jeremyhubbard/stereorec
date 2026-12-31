@@ -208,18 +208,18 @@ class DeviceTest(unittest.TestCase):
     def test_colors(self):
         self.use_config('{"led_enabled": true, "led_brightness": 1.0, "led_state_colors": {"IDLE": [0, 255, 0], "RECORDING": [255, 0, 0]}}')
         code, answer, _ = self.ask("colors")
-        self.assertEqual((code, answer["enabled"], answer["leds"]), (0, True, 2))
+        self.assertEqual((code, answer["enabled"], answer["leds"]), (0, True, 3))
         self.assertEqual(answer["colors"], {
             "BOOTING": [0, 0, 0], "IDLE": [0, 255, 0], "RECORDING": [255, 0, 0], "RECORDING_BACKUP": [255, 0, 1],
-            "RECOVERING": [0, 0, 0], "ERROR": [0, 0, 0], "UPDATING": [0, 60, 60], "TEMP_WARNING": [60, 40, 0], "TEMP_DANGER": [60, 0, 0],
+            "RECOVERING": [0, 0, 0], "ERROR": [0, 0, 0], "UPDATING": [0, 60, 60], "TEMP_WARNING": [60, 40, 0], "TEMP_DANGER": [60, 40, 0],
         })
 
     def test_trying_a_color(self):
         self.use_config('{"led_enabled": true}')
         self.assertEqual(self.ask("show-color", "RECORDING_BACKUP", "255", "0", "1")[:2], (0, {}))
-        self.assertEqual(led_control.shown(), (0, (255, 0, 1)))
+        self.assertEqual(led_control.shown(), (255, 0, 1))
         self.assertEqual(self.ask("show-color", "TEMP_DANGER", "9", "8", "7")[0], 0)
-        self.assertEqual(led_control.shown(), (1, (9, 8, 7)))
+        self.assertEqual(led_control.shown(), (9, 8, 7))
         with mock.patch.object(led_control.time, "monotonic", return_value=led_control.time.monotonic() + 121):
             self.assertIsNone(led_control.shown())  # the app has gone
         self.assertEqual(self.ask("show-color", "off")[0], 0)
@@ -230,14 +230,13 @@ class DeviceTest(unittest.TestCase):
         self.assertIn("is recording", self.ask("show-color", "IDLE", "1", "2", "3")[2])
         self.assertIn("is recording", self.ask("set-colors", "IDLE=1,2,3")[2])
         recording_switch.report(IDLE)
-        self.use_config('{"led_enabled": true, "led_count": 1}')
-        self.assertEqual(self.ask("show-color", "IDLE", "1", "2", "3")[0], 0)
+        self.use_config('{"led_enabled": true, "led_count": 0}')
         self.assertIn("turned off", self.ask("show-color", "TEMP_DANGER", "1", "2", "3")[2])
         recording_switch.clear_report()
         self.assertIn("doesn't answer", self.ask("show-color", "IDLE", "1", "2", "3")[2])
 
     def test_unreadable_files_show_nothing(self):
-        for content in ("", "[]", "{}", "[0, 1, 2, 3]", '[0, 1, 2, "x", 9]', "[0, 1, 2, 3, NaN]", "[0, 1, 2, 300, 1e9]", "[1e999, 1, 2, 3, 5]", "null"):
+        for content in ("", "[]", "{}", "[1, 2, 3]", '[1, 2, "x", 9]', "[1, 2, 3, NaN]", "[1, 2, 300, 1e9]", "[1e999, 2, 3, 5]", "[0, 1, 2, 3, 1e9]", "null"):
             with open(os.path.join(self.dir, led_control.SHOW_NAME), "w") as fh:
                 fh.write(content)
             self.assertIsNone(led_control.shown(), content)
@@ -251,7 +250,7 @@ class DeviceTest(unittest.TestCase):
             **json.loads(before),
             "led_state_colors": {"IDLE": [0, 255, 0], "RECORDING": [255, 0, 0], "RECORDING_BACKUP": [255, 0, 1]},
             "led_update_color": [0, 9, 9],
-            "led_thermal_colors": {"normal": [0, 0, 0], "warning": [60, 40, 0], "danger": [255, 0, 0]},
+            "led_thermal_colors": {"warning": [60, 40, 0], "danger": [255, 0, 0]},
         })
         self.assertIn('"RECORDING_BACKUP": [255, 0, 1]\n', text)  # still easy to edit by hand
         self.assertEqual(self.read_config(".old"), before)

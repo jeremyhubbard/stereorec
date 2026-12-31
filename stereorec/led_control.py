@@ -34,11 +34,11 @@ def _remove(name: str) -> bool:
         return False
 
 
-def show(pixel: int, color: Color, seconds: float = MAX_SHOW_S) -> None:
-    """Show, or keep showing, a color on one LED for this long from now."""
+def show(color: Color, seconds: float = MAX_SHOW_S) -> None:
+    """Show, or keep showing, a color on the LEDs for this long from now."""
     new = _path(SHOW_NAME) + ".new"
     with open(new, "w", encoding="ascii") as fh:
-        json.dump([pixel, *color, time.monotonic() + seconds], fh)
+        json.dump([*color, time.monotonic() + seconds], fh)
     os.replace(new, _path(SHOW_NAME))
 
 
@@ -46,18 +46,18 @@ def end_show() -> None:
     _remove(SHOW_NAME)
 
 
-def shown() -> Optional[Tuple[int, Color]]:
-    """(pixel, color) to show now, or None. Never raises: this must not disturb the recorder."""
+def shown() -> Optional[Color]:
+    """The color to show now, or None. Never raises: this must not disturb the recorder."""
     try:
         with open(_path(SHOW_NAME), "r", encoding="ascii") as fh:
             *numbers, until = json.load(fh)
-        pixel, red, green, blue = (int(number) for number in numbers)
+        red, green, blue = (int(number) for number in numbers)
         left = float(until) - time.monotonic()
     except (OSError, ValueError, TypeError, OverflowError):
         return None
     if not 0 < left <= MAX_SHOW_S or not all(0 <= part <= 255 for part in (red, green, blue)):
         return None
-    return pixel, (red, green, blue)
+    return red, green, blue
 
 
 def colors_changed() -> None:

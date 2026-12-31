@@ -35,12 +35,12 @@ _LOG_BYTES = 1024 * 1024  # of each log, the newest part
 # The speed test of a drive: this much flat out, then this long at the pace of a recording.
 _SPEED_MB = 128
 _SPEED_S = 30.0
-# What the app calls a color: (setting, name in it, which LED)
+# What the app calls a color: (setting, name in it)
 _COLORS = {
-    **{name: ("led_state_colors", name, 0) for name in ("BOOTING", "IDLE", "RECORDING", "RECORDING_BACKUP", "RECOVERING", "ERROR")},
-    "UPDATING": ("led_update_color", None, 0),
-    "TEMP_WARNING": ("led_thermal_colors", "warning", 1),
-    "TEMP_DANGER": ("led_thermal_colors", "danger", 1),
+    **{name: ("led_state_colors", name) for name in ("BOOTING", "IDLE", "RECORDING", "RECORDING_BACKUP", "RECOVERING", "ERROR")},
+    "UPDATING": ("led_update_color", None),
+    "TEMP_WARNING": ("led_thermal_colors", "warning"),
+    "TEMP_DANGER": ("led_thermal_colors", "danger"),
 }
 
 
@@ -223,9 +223,14 @@ def colors() -> dict:
     """The LED colors the camera uses now, whether they come from config.json or not."""
     config = Config.load()
     values = {}
-    for name, (setting, key, _) in _COLORS.items():
+    for name, (setting, key) in _COLORS.items():
         value = getattr(config, setting)
-        values[name] = list(config.backup_color() if name == "RECORDING_BACKUP" else value.get(key, (0, 0, 0)) if key else value)
+        values[name] = list(value.get(key, (0, 0, 0)) if key else value)
+    values.update(
+        RECORDING_BACKUP=list(config.backup_color()),
+        TEMP_WARNING=list(config.thermal_color("warning")),
+        TEMP_DANGER=list(config.thermal_color("danger")),
+    )
     return {"enabled": config.led_enabled, "leds": config.led_count, "colors": values}
 
 
@@ -242,10 +247,10 @@ def show_color(name: str, parts: List[str]) -> dict:
     _refuse_while_recording()
     if recording_switch.read_report() is None:
         raise Refused("The recorder doesn't answer, so it can't show colors.")
-    config, pixel = Config.load(), _COLORS[name][2]
-    if not config.led_enabled or pixel >= config.led_count:
-        raise Refused("This LED is turned off in the camera's settings.")
-    led_control.show(pixel, tuple(color))
+    config = Config.load()
+    if not config.led_enabled or not config.led_count:
+        raise Refused("The LEDs are turned off in the camera's settings.")
+    led_control.show(tuple(color))
     return {}
 
 
@@ -275,9 +280,9 @@ def set_colors(items: List[str]) -> dict:
     except OSError as exc:
         raise Refused(f"The camera's config.json can't be read: {exc.strerror or exc}") from None
     # A map in the file replaces the whole default one, so it has to be complete.
-    maps = {setting: {k: list(v) for k, v in getattr(config, setting).items()} for setting, key, _ in _COLORS.values() if key}
+    maps = {setting: {k: list(v) for k, v in getattr(config, setting).items()} for setting, key in _COLORS.values() if key}
     for name, color in new.items():
-        setting, key, _ = _COLORS[name]
+        setting, key = _COLORS[name]
         if key:
             maps[setting][key] = color
         settings[setting] = maps[setting] if key else color

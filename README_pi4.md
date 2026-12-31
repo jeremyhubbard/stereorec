@@ -208,7 +208,7 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── recording_pause.py   # pauses the recorder while videos are copied
 │   ├── preview.py           # small pictures for the live view, only on request
 │   ├── live_view.py         # the live view page, a separate program
-│   ├── led_manager.py       # NeoPixel status LEDs (state + thermal indicator)
+│   ├── led_manager.py       # NeoPixel status LEDs (state, and heat)
 │   ├── led_control.py       # colors that the app tries on the LEDs, or has changed
 │   ├── sd_notify.py         # systemd readiness + watchdog pings
 │   ├── logging_setup.py     # rotating logs (USB + RAM fallback)
@@ -349,13 +349,13 @@ line up to 5V). Test — the `rpi_ws281x` DMA backend **requires root**:
 ```python
 # led_test.py
 import board, neopixel
-pixels = neopixel.NeoPixel(board.D21, 2, pixel_order=neopixel.GRB, auto_write=True)
+pixels = neopixel.NeoPixel(board.D21, 3, pixel_order=neopixel.GRB, auto_write=True)
 pixels.fill((0, 40, 0))     # dim green
 ```
 ```bash
 sudo ~/stereorec-venv/bin/python led_test.py
 ```
-(`2` above matches the recorder's default `led_count`; use your actual strip length if
+(`3` above matches the recorder's default `led_count`; use your actual strip length if
 different.) Note: don't use GPIO12, 13, 18 or 19 for the LEDs. They share the PWM
 hardware that the enclosure fans need (see `tools/fan_test.py`). An older build with the LEDs on GPIO18
 keeps working without fans, as long as its `config.json` says `"led_gpio_pin": 18`.
@@ -363,21 +363,20 @@ keeps working without fans, as long as its `config.json` says `"led_gpio_pin": 1
 ### 7b. Verify the integrated status indicator
 With the wiring confirmed above, enable it in the recorder itself:
 ```json
-{ "led_enabled": true, "led_gpio_pin": 21, "led_count": 2 }
+{ "led_enabled": true, "led_gpio_pin": 21, "led_count": 3 }
 ```
 Then run the app **as root** (same requirement as `led_test.py`, and the default for the
 systemd service — see [Installation](#installation-raspberry-pi-4-raspberry-pi-os-bookworm-or-trixie)):
 ```bash
 sudo /opt/stereorec/venv/bin/python -m stereorec
 ```
-Confirm pixel 0 follows the state machine live — blue during `BOOTING`, green in `IDLE`, red
+Confirm the LEDs, all in the same color, follow the state machine live — blue during `BOOTING`, green in `IDLE`, red
 once `RECORDING` starts, raspberry (purple-red) when recording on a backup drive after a
 failover, yellow if forced into `RECOVERING` (e.g. pull the USB). **If recording shows
 green and idle shows red**, the strip's color order doesn't match `led_pixel_order`: set
 `"led_pixel_order": "RGB"` in config.json (the default `"GRB"` suits most WS2812 strips, but
-not all). And, if
-`led_count >= 2`, pixel 1 reflects the thermal zone (off/amber/red — see
-[Thermal protection](#thermal-protection)). Both should go dark within `TimeoutStopSec` of
+not all). When the CPU gets hot, the second one turns amber. While it's too hot, all of them show amber instead and the second one blinks (see
+[Thermal protection](#thermal-protection)). They should all go dark within `TimeoutStopSec` of
 Ctrl-C/`SIGTERM` (the graceful shutdown blanks the strip while the Pi still has power).
 
 ---
@@ -675,7 +674,7 @@ and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
   at the pace of a recording, to see how long the drive pauses. It deletes its test data again, and
   refuses while something is recorded or copied.
 * **`colors`, `show-color` and `set-colors`** are for the app's color picker. A color that's tried shows
-  on the LED itself, for two minutes at most and never while recording. Saving changes only the LED colors
+  on the LEDs themselves, for two minutes at most and never while recording. Saving changes only the LED colors
   in `config.json`, keeps the file as it was as `config.json.old`, and needs no restart.
 * **Other commands:** `info`, `update` (now, instead of waiting for the timer), `restart`, `off`,
   `passwords` (of the live view) and `logs`. While it's recording, `update`, `restart` and `off` refuse.
@@ -706,7 +705,7 @@ offline since the check just times out fast):
    changed, `pip install` runs too. If anything fails, the error is logged and the recorder is
    never touched. The next check tries again.
 4. Only then interrupt recording: `systemctl stop stereorec` (graceful — finalizes the file
-   exactly like a manual stop), light pixel 0 with `led_update_color` (cyan by default — see
+   exactly like a manual stop), light the LEDs with `led_update_color` (cyan by default — see
    [Status LEDs](#configuration)), switch to the new commit, install changed service files, and
    start `stereorec` again. If it was recording, it goes on in a new session.
    * **If the new version doesn't start,** code and service files are rolled back and the old
@@ -1184,8 +1183,8 @@ backup   STEREOREC/20260530_213100/video_2.ts
 The log follows the active drive. The log on each drive covers the time that drive was in use,
 plus the RAM fallback log from before it was first used.
 
-**Seeing it on the LED.** While recording on a backup drive, the state LED shows raspberry
-(purple-red) instead of the usual red. It goes back to red once recording returns to the drive
+**Seeing it on the LED.** While recording on a backup drive, the LEDs show raspberry
+(purple-red) instead of the usual red. They go back to red once recording returns to the drive
 the session started on.
 
 **Cost of a switch.** A switch is a normal stop and resume: the current file is finalized and
@@ -1284,9 +1283,9 @@ polls the SoC temperature (`/sys/class/thermal/thermal_zone0/temp`) every
 
 | Zone | Trigger | Effect |
 |---|---|---|
-| `normal` | below `temp_warning_c` | thermal LED off. |
-| `warning` | ≥ `temp_warning_c` | thermal LED shows the warning color; recording is unaffected. |
-| `danger` | ≥ `temp_danger_c` | thermal LED shows the danger color, **and** the current recording is safely finalized** (not discarded) and the orchestrator moves to `RECOVERING`. |
+| `normal` | below `temp_warning_c` | none. |
+| `warning` | ≥ `temp_warning_c` | the second LED shows the warning color, without blinking; recording is unaffected. |
+| `danger` | ≥ `temp_danger_c` | the LEDs show the danger color and the second one blinks, **and** the current recording is safely finalized** (not discarded) and the orchestrator moves to `RECOVERING`. |
 
 Recording auto-resumes into a **new** video file once the temperature drops back below
 `temp_danger_c - temp_recovery_hysteresis_c` (the hysteresis gap prevents rapidly flapping
@@ -1294,10 +1293,11 @@ in and out of the danger zone right at the threshold). This is treated like the 
 faults in the [Recovery model](#recovery-model) table — footage up to the safe-stop is never
 lost, only the small window while the CPU is too hot to trust the encode is skipped.
 
-If `led_enabled: true` and `led_count >= 2`, pixel 1 shows the live thermal zone (see
-[Status LEDs](#7-optional-neopixel-status-leds--raspberry-pi-4) / **7b**); with fewer than 2
-pixels only the state indicator (pixel 0) is shown, but the safe-stop behavior and logging
-still apply regardless of whether LEDs are enabled at all.
+If `led_enabled: true`, the second LED is amber in the warning zone, while the others go on showing the
+recorder's state. All the LEDs show amber instead of the recorder's state for as long as it's in the
+danger zone, and the second one blinks (see
+[Status LEDs](#7-optional-neopixel-status-leds--raspberry-pi-4) / **7b**). A single LED shows no warning and doesn't blink. The
+safe-stop behavior and logging apply regardless of whether LEDs are enabled at all.
 
 The temperatures are logged every 10 minutes, and the highest ones when the recorder stops:
 
@@ -1399,22 +1399,22 @@ overrides in this order (later wins):
 **Thermal** (see [Thermal protection](#thermal-protection))
 | Field | Default | Purpose |
 |---|---|---|
-| `temp_warning_c` | `70.0` | ≥ this → warning zone (thermal LED only). |
-| `temp_danger_c` | `80.0` | ≥ this → danger zone: thermal LED **and** safe-stop recording. |
+| `temp_warning_c` | `70.0` | ≥ this → warning zone (second LED amber). |
+| `temp_danger_c` | `80.0` | ≥ this → danger zone: amber LEDs **and** safe-stop recording. |
 | `temp_recovery_hysteresis_c` | `5.0` | Must drop below `temp_danger_c - hysteresis` before auto-resuming, to avoid flapping. |
 | `temp_poll_interval_s` | `5.0` | Thermal monitor poll interval. |
 
 **Status LEDs** (see [NeoPixel status LEDs](#7-optional-neopixel-status-leds--raspberry-pi-4))
 | Field | Default | Purpose |
 |---|---|---|
-| `led_enabled` | `false` | Drive the NeoPixel strip as a live state/thermal indicator. |
+| `led_enabled` | `false` | Drive the NeoPixel strip as a live status indicator. |
 | `led_gpio_pin` | `21` | BCM GPIO pin (`board.D<pin>`). Not 12, 13, 18 or 19 if there are fans. |
-| `led_count` | `2` | Pixel 0 = state, pixel 1 = thermal zone (thermal indicator needs `>= 2`). |
+| `led_count` | `3` | How many LEDs. They all show the same, except the second one when it's hot: amber in the warning zone, blinking in the danger zone. |
 | `led_brightness` | `0.2` | 0–1 brightness scale. |
 | `led_pixel_order` | `"GRB"` | Matches the wiring test's `led_test.py`. |
 | `led_state_colors` | see `config.py` | `{state_name: (r,g,b)}` — defaults: `BOOTING` blue, `IDLE` green, `RECORDING` red, `RECORDING_BACKUP` raspberry `(60,0,5)`, `RECOVERING` yellow, `ERROR` magenta, `SHUTDOWN` off. `RECORDING_BACKUP` shows while recording on a drive other than the one this session first recorded to, i.e. after a [failover](#backup-drive-failover); it's back to plain red once recording returns to that drive. Overriding this field replaces the whole map. A missing state shows as off, except `RECORDING_BACKUP`: that's then as bright as your `RECORDING` color, with the least blue the LED can show. |
-| `led_thermal_colors` | see `config.py` | `{"normal"/"warning"/"danger": (r,g,b)}` — defaults: off / amber / red. |
-| `led_update_color` | `(0,60,60)` cyan | Pixel 0 color shown by `tools/check_for_update.py` while an update is in progress — see [Auto-updating over Ethernet](#auto-updating-over-ethernet). |
+| `led_thermal_colors` | see `config.py` | `{"warning"/"danger": (r,g,b)}` — defaults: both amber `(60,40,0)`. `"warning"` is for the second LED, `"danger"` for all of them. `"normal"` from older versions is ignored. |
+| `led_update_color` | `(0,60,60)` cyan | Color shown by `tools/check_for_update.py` while an update is in progress — see [Auto-updating over Ethernet](#auto-updating-over-ethernet). |
 
 **Live view** (see [Live view over Wi-Fi](#live-view-over-wi-fi))
 | Field | Default | Purpose |
@@ -1529,8 +1529,8 @@ python3 -m unittest discover -s tests     # recovery logic, against fake hardwar
 
 ### 5. Thermal danger simulation
 * Temporarily lower `temp_warning_c` / `temp_danger_c` (e.g. to a few degrees below the
-  current idle CPU temp) in `config.json` and restart. Expect: the thermal LED (pixel 1, if
-  `led_enabled`) shows warning then danger colors, a log line noting the danger zone, the
+  current idle CPU temp) in `config.json` and restart. Expect: the LEDs (if
+  `led_enabled`) show the second one amber in the warning zone, then all amber with the second one blinking, a log line noting the danger zone, the
   current recording safely finalized (not discarded), state → `RECOVERING`. Restore the
   normal thresholds (or let the CPU cool) and confirm recording resumes into a new video
   file once back below `temp_danger_c - temp_recovery_hysteresis_c`.
@@ -1540,7 +1540,7 @@ python3 -m unittest discover -s tests     # recovery logic, against fake hardwar
 ### 6. Auto-update (dev machines with ethernet only)
 * **Happy path:** push a trivial commit (e.g. a comment change) to the GitHub remote, then
   `sudo systemctl start stereorec-update.service` for an immediate check (or wait for the
-  timer). Expect: pixel 0 turns the `led_update_color` cyan, `journalctl -u stereorec-update
+  timer). Expect: the LEDs turn the `led_update_color` cyan, `journalctl -u stereorec-update
   -f` shows the update found → service stopped → started → `Update applied successfully`, `stereorec` restarts into
   a new session, and `git -C /opt/stereorec log -1` shows the new commit.
 * **Rollback:** push a commit with a deliberate syntax error, trigger a check the same way.

@@ -4,7 +4,7 @@ There is exactly one thread that mutates the recording pipeline and state --
 this orchestrator's own main-loop thread. Every worker (USB poller, frame
 health monitor, recorder monitor, thermal monitor) only sets thread-safe flags
 or logs; the orchestrator drains those flags and drives state each tick. The
-one deliberate exception is the thermal status LED, which the thermal thread
+one deliberate exception is the LEDs' heat signal, which the thermal thread
 updates directly -- it's a status light, not part of the recording pipeline.
 """
 
