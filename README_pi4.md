@@ -688,12 +688,9 @@ and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
   standard Raspberry Pi OS; check with `sudo -n true`, which should print nothing.
 
 ### Auto-updating over Ethernet
-> **Assumption this leans on: Ethernet is only ever connected to this device during
-> development, never during an unattended field recording.** That's what makes it safe to
-> treat "a newer release exists" as "safe to stop recording, update, and restart" without any
-> live in-process pause/resume or way to defer an update mid-recording. If a deployment ever
-> needs ethernet plugged in during real field recording, disable this first (see below) — the
-> WiFi/Bluetooth radios being off doesn't help here, since this uses the wired interface.
+> **A recording is never interrupted.** While the camera records, or is about to, the update waits. The
+> log says `Not updating to ... yet: the camera is recording`, and the first check after the recording
+> installs it.
 
 `/opt/stereorec` is a git working tree (see Installation, step 2), so it can pick up new
 [signed releases](#signed-releases) from its git remote. Commits without a release are ignored. `systemd/stereorec-update.timer` runs
@@ -704,20 +701,19 @@ offline since the check just times out fast):
 2. Find the newest release **signed with a key from `release_signers`**, as that file is on the
    device now. Others are logged as `Refusing release ...` and ignored. Older than what's installed
    means already up to date.
-3. Otherwise, **check the new commit while recording continues**. It's unpacked in RAM, then:
+3. Otherwise, **if nothing is being recorded or copied, check the new commit**. It's unpacked in RAM, then:
    it must be a fast-forward that doesn't touch files edited on the device, every Python file
    must compile, and systemd must accept any changed service files. If `requirements.txt`
    changed, `pip install` runs too. If anything fails, the error is logged and the recorder is
    never touched. The next check tries again.
-4. Only then interrupt recording: `systemctl stop stereorec` (graceful — finalizes the file
-   exactly like a manual stop), light the LEDs with `led_update_color` (cyan by default — see
+4. Look again whether a recording has started meanwhile. If not: `systemctl stop stereorec`, light the LEDs with `led_update_color` (cyan by default — see
    [Status LEDs](#configuration)), switch to the new commit, install changed service files, and
-   start `stereorec` again. If it was recording, it goes on in a new session.
+   start `stereorec` again.
    * **If the new version doesn't start,** code and service files are rolled back and the old
      version is started. This catches a crash while the program is loading (a bad import, say),
      not one that comes later.
-   * **A commit that fails at this stage is tried only once,** so it can't keep interrupting
-     recordings. It's remembered in `/run/stereorec-update-failed` until you publish a newer release,
+   * **A commit that fails at this stage is tried only once,** so the recorder isn't
+     restarted again and again. It's remembered in `/run/stereorec-update-failed` until you publish a newer release,
      delete that file, or reboot.
    * **The recorder is always started again**, even if stopping it timed out or a step crashed.
      A failed start is tried 3 times, then logged as `CRITICAL`.
@@ -1576,17 +1572,19 @@ python3 -m unittest discover -s tests     # recovery logic, against fake hardwar
 * **Happy path:** [release](#signed-releases) a trivial commit (e.g. a comment change), then
   `sudo systemctl start stereorec-update.service` for an immediate check (or wait for the
   timer). Expect: the LEDs turn the `led_update_color` cyan, `journalctl -u stereorec-update
-  -f` shows the update found → service stopped → started → `Update applied successfully`, `stereorec` restarts into
-  a new session, and `git -C /opt/stereorec log -1` shows the new commit.
+  -f` shows the update found → service stopped → started → `Update applied successfully`, `stereorec` starts again, and `git -C /opt/stereorec log -1` shows the new commit.
 * **Signature:** push a tag that isn't signed (`git tag v99.0.0`, then push it) and trigger a check.
   Expect: `Refusing release v99.0.0: it isn't signed`, and the recorder keeps running. Delete the tag again:
   `git push origin :v99.0.0` and `git tag -d v99.0.0`.
 * **Rollback:** release a commit with a deliberate syntax error, trigger a check the same way.
-  Expect: `py_compile failed`, then `recording was not interrupted`, and the recorder keeps
+  Expect: `py_compile failed`, then `the recorder was not stopped`, and the recorder keeps
   running the old commit. For the rollback itself, release a commit that compiles but can't start
   (e.g. `import nonexistent` at the top of `stereorec/app.py`). Expect: `The new version doesn't
-  start`, a rollback (`git -C /opt/stereorec log -1` shows the *old* commit), recording again on
-  the old version, and `Not updating to ...` on later checks instead of another interruption.
+  start`, a rollback (`git -C /opt/stereorec log -1` shows the *old* commit), the recorder running again on
+  the old version, and `Not updating to ...` on later checks instead of another restart.
+* **While recording:** start a recording in the app, then trigger a check with a newer release waiting.
+  Expect: `Not updating to ... yet: the camera is recording`, and a recording without a gap. Stop it and
+  check again: now it updates.
 * **Button (if wired):** press the GPIO17 button and confirm the same check runs immediately
   (`journalctl -u stereorec-update -f`), and that a second press while one is already running
   doesn't start an overlapping run (`systemctl status stereorec-update.service` shows only one
@@ -1747,12 +1745,9 @@ footage. Worth deciding explicitly rather than adopting by default.
 * **Thermal safe-stop is footage-preserving but not seamless.** A sustained danger-zone
   temperature ends the current file and waits for the CPU to cool before resuming into a new
   one — by design, since the alternative is risking the encode during a thermal-throttle event.
-* **Auto-update stops and restarts recording.** If `stereorec-update.timer` is enabled and the
-  device is on a network with a newer commit available, it *will* stop the current recording
-  (safely, finalizing the file), update, and restart — see
-  [Auto-updating over Ethernet](#auto-updating-over-ethernet). This is only safe under this
-  build's explicit assumption that ethernet is connected during development, not during an
-  unattended field recording; disable the timer before any deployment where that might not hold.
+* **Auto-update restarts the recorder,** but never during a recording — see
+  [Auto-updating over Ethernet](#auto-updating-over-ethernet). For about a minute after that, the
+  camera can't start one.
 
 ## License
 

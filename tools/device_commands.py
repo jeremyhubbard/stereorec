@@ -55,10 +55,13 @@ def _run(*command: str, timeout: float = 30) -> subprocess.CompletedProcess:
         raise Refused(f"{command[0]} didn't work: {exc}") from None
 
 
+_RECORDING = "The camera is recording. Stop the recording first."
+
+
 def _refuse_while_recording() -> None:
     report = recording_switch.read_report() or {}
     if report.get("recording") or report.get("wanted"):
-        raise Refused("The camera is recording. Stop the recording first.")
+        raise Refused(_RECORDING)
 
 
 def version() -> dict:
@@ -165,7 +168,8 @@ def update() -> dict:
     """Install the newest version now. The same update the timer does, so with the same checks."""
     from tools import check_for_update
 
-    _refuse_while_recording()
+    if recording_switch.in_use():  # what the updater itself goes by
+        raise Refused(_RECORDING)
     if recording_pause.is_requested():
         raise Refused("Videos are being copied, or copying was just broken off. Try again in 5 minutes.")
     if not check_for_update.git_fetch():

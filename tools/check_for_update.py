@@ -5,25 +5,24 @@ Run as root (same as stereorec.service) by systemd/stereorec-update.timer (every
 few minutes) or on demand via `systemctl start stereorec-update.service` / the
 optional GPIO button watcher (tools/update_button_watcher.py).
 
-Assumption this design leans on: Ethernet is only ever connected to this device
-during development, never during an unattended field recording -- so it's safe
-to treat "a newer release exists" as "safe to stop recording, update, and
-restart" without any live in-process pause/resume. See README_pi4.md's
-"Auto-updating over Ethernet" section.
+A recording is never interrupted: while there is one, or videos are being copied,
+the update waits for a later run. See README_pi4.md's "Auto-updating over
+Ethernet" section.
 
 Flow:
   1. git fetch (short timeout) -- offline/unreachable just means nothing to do.
   2. Find the newest release signed with a key from release_signers. Anything else
      is ignored. Already in HEAD means up to date (then only
      check that the installed service files are current, see sync_units()).
-  3. While the recorder keeps recording: unpack the new commit in RAM and check
-     it (see prepare_update()). If anything is wrong with it, stop here.
+  3. Stop here while something is recorded or copied. Otherwise unpack the new
+     commit in RAM and check it (see prepare_update()). If anything is wrong with
+     it, or a recording has started meanwhile, stop here too.
   4. Stop stereorec.service, light the LED update color, switch to the new
      commit and install any changed service files. Start the service again
      whatever happened. If it doesn't start, roll everything back.
   5. Copy this run's log onto the USB drive once it's mounted.
 
-A commit that fails in step 4 has cost a recording interruption, so it's
+A commit that fails in step 4 has cost a restart of the recorder, so it's
 remembered and not tried again until the next reboot (see FAILED_MARKER).
 """
 
@@ -46,7 +45,7 @@ from typing import Dict, Optional, Set
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_DIR)
 
-from stereorec import recording_pause, releases  # noqa: E402
+from stereorec import recording_pause, recording_switch, releases  # noqa: E402
 from stereorec.config import Config  # noqa: E402
 from stereorec.led_manager import LedManager  # noqa: E402
 from stereorec.tool_logs import copy_to_usb, setup_logging  # noqa: E402
@@ -463,8 +462,20 @@ def clear_attempt() -> None:
         pass
 
 
+def must_wait(remote: str) -> bool:
+    """Would the update get in the way right now? It restarts the recorder and unmounts the drives."""
+    if recording_switch.in_use():
+        why = "the camera is recording"
+    elif recording_pause.is_requested():
+        why = "videos are being copied"
+    else:
+        return False
+    logger.info("Not updating to %s yet: %s", remote[:8], why)
+    return True
+
+
 def prepare_update(local: str, remote: str) -> Optional[Dict[str, bytes]]:
-    """Check everything that can be checked while the recorder keeps recording.
+    """Check everything that can be checked while the recorder keeps running.
 
     Returns the service files to install, or None if this update can't go ahead.
     """
@@ -552,7 +563,7 @@ def restart_recorder(attempts: int = START_ATTEMPTS) -> bool:
 
 
 def stop_and_update(local: str, remote: str, units: Dict[str, bytes]) -> bool:
-    """The part that interrupts recording. True if the new version is running."""
+    """The part that stops the recorder. True if the new version is running."""
     _state.phase = "stopping service"
     # Both set before the stop, not after: a stop that times out, or this script
     # being killed while waiting for it, still ends with the recorder stopped.
@@ -635,17 +646,20 @@ def main() -> int:
         flush_log_to_usb(config)
         return 1
 
-    if recording_pause.is_requested():  # restarting the recorder unmounts the drives
-        logger.info("Not updating to %s yet: videos are being copied", remote[:8])
+    if must_wait(remote):
         flush_log_to_usb(config)
         return 0
 
     logger.info("Update available: %s -> %s", local[:8], remote[:8])
     units = prepare_update(local, remote)
     if units is None:
-        logger.error("Not updating to %s -- recording was not interrupted", remote[:8])
+        logger.error("Not updating to %s -- the recorder was not stopped", remote[:8])
         flush_log_to_usb(config)
         return 1
+
+    if must_wait(remote):  # preparing can take minutes, so somebody may have started a recording
+        flush_log_to_usb(config)
+        return 0
 
     ok = stop_and_update(local, remote, units)
     # The recorder unmounted the drive when it stopped; give it time to come back.

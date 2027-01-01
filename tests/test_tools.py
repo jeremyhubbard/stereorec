@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from tests import fakes  # noqa: F401  (must come before stereorec imports)
-from stereorec import releases, tool_logs, util
+from stereorec import recording_pause, recording_switch, releases, tool_logs, util
 from stereorec.config import Config
 from tools import check_for_update as updater
 from tools import correct_aspect, hardware_test, make_release
@@ -105,6 +105,7 @@ class UpdaterTest(unittest.TestCase):
             self.start_patch(mock.patch.object(updater, name, replacement))
         self.start_patch(mock.patch.object(updater.signal, "signal"))
         self.start_patch(mock.patch.object(util, "_fsync_dir"))
+        self.start_patch(mock.patch.object(recording_pause, "RUN_DIR", self.ram))
 
     def start_patch(self, patcher):
         patcher.start()
@@ -295,6 +296,36 @@ class UpdaterTest(unittest.TestCase):
         self.assertNotIn("stop", self.events)
         self.assert_on(1)
         self.assertEqual(self.run_updater(), 0)  # afterwards it goes through
+        self.assert_on(2)
+
+    def test_no_update_during_a_recording(self):
+        self.push({"stereorec/app.py": "VERSION = 2\n", "requirements.txt": "b\n"})
+        idle = {"wanted": False, "recording": False}
+        for status in ({"wanted": True, "recording": True}, {"wanted": True, "recording": False},
+                       {"wanted": False, "recording": True}):
+            recording_switch.report(status)
+            self.assertEqual(self.run_updater(), 0)
+            self.assertEqual(self.events, [])  # not even pip: the recording needs the processor
+        recording_switch.clear_report()
+        recording_switch.turn_on()  # the recorder hasn't reacted yet, or has just crashed
+        self.assertEqual(self.run_updater(), 0)
+        self.assertEqual(self.events, [])
+        self.assert_on(1)
+
+        recording_switch.turn_off()
+        recording_switch.report(idle)
+        self.assertEqual(self.run_updater(), 0)  # afterwards it goes through
+        self.assert_on(2)
+
+    def test_recording_started_while_the_update_is_prepared(self):
+        self.push({"stereorec/app.py": "VERSION = 2\n", "requirements.txt": "b\n"})
+        self.results["pip"] = lambda: recording_switch.turn_on() or True
+        self.assertEqual(self.run_updater(), 0)
+        self.assertEqual(self.events, ["pip"])
+        self.assert_on(1)
+        recording_switch.turn_off()
+        self.results.clear()
+        self.assertEqual(self.run_updater(), 0)  # it doesn't count as a failed attempt
         self.assert_on(2)
 
     def test_syntax_error(self):

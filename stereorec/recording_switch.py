@@ -63,6 +63,13 @@ def is_on() -> bool:
     return os.path.exists(_path(SWITCH_NAME))
 
 
+def in_use() -> bool:
+    """Is something recorded, or about to be? Then nothing may stop the recorder."""
+    status = read_report() or {}
+    # The switch too: it's on before the recorder reacts to it, and while that restarts after a crash.
+    return bool(status.get("recording") or status.get("wanted") or is_on())
+
+
 def report(status: dict) -> bool:
     """Called by the recorder. Never raises: this must not disturb a recording."""
     try:
