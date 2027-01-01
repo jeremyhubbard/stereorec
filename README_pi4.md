@@ -206,6 +206,7 @@ stereorec/                       # /opt/stereorec on the Pi
 │   ├── network.py           # is the camera on a network?
 │   ├── recording_switch.py  # recording on command, and the recorder's status
 │   ├── recording_pause.py   # pauses the recorder while videos are copied
+│   ├── releases.py          # checks the signature of a release
 │   ├── preview.py           # small pictures for the live view, only on request
 │   ├── live_view.py         # the live view page, a separate program
 │   ├── led_manager.py       # NeoPixel status LEDs (state, and heat)
@@ -216,7 +217,8 @@ stereorec/                       # /opt/stereorec on the Pi
 │   └── util.py              # durable/atomic filesystem primitives
 ├── tools/
 │   ├── correct_aspect.py       # offline anamorphic aspect-ratio correction
-│   ├── check_for_update.py     # git fetch/pull + restart, see Auto-updating over Ethernet
+│   ├── check_for_update.py     # signed release + restart, see Auto-updating over Ethernet
+│   ├── make_release.py         # signs a release, on your own computer
 │   ├── fan_test.py             # finds the PWM frequency and lowest speed of the enclosure fans
 │   ├── update_button_watcher.py  # optional GPIO button -> on-demand update check
 │   ├── log_failure_report.py   # crash diagnostics bundle, see Diagnosing watchdog/crash restarts
@@ -237,6 +239,7 @@ stereorec/                       # /opt/stereorec on the Pi
 │   └── journald-volatile.conf     # keeps the journal in RAM, see Reducing SD-card wear
 ├── tests/                   # run off the Pi, see Testing & fault-injection
 ├── .gitignore
+├── release_signers          # public keys that may sign releases
 ├── config.example.json
 ├── requirements.txt
 ├── SupportedResolutions.txt # sensor modes this HAT reports
@@ -687,18 +690,20 @@ and copies them. On the Pi, `tools/copy_videos.py` answers it over SSH:
 ### Auto-updating over Ethernet
 > **Assumption this leans on: Ethernet is only ever connected to this device during
 > development, never during an unattended field recording.** That's what makes it safe to
-> treat "a newer commit exists" as "safe to stop recording, update, and restart" without any
+> treat "a newer release exists" as "safe to stop recording, update, and restart" without any
 > live in-process pause/resume or way to defer an update mid-recording. If a deployment ever
 > needs ethernet plugged in during real field recording, disable this first (see below) — the
 > WiFi/Bluetooth radios being off doesn't help here, since this uses the wired interface.
 
 `/opt/stereorec` is a git working tree (see Installation, step 2), so it can pick up new
-commits pushed to its GitHub remote. `systemd/stereorec-update.timer` runs
+[signed releases](#signed-releases) from its git remote. Commits without a release are ignored. `systemd/stereorec-update.timer` runs
 `tools/check_for_update.py` every 5 minutes (`OnUnitActiveSec=5min`; negligible cost when
 offline since the check just times out fast):
 
 1. `git fetch` (15s timeout) — no network/unreachable just means "nothing to do."
-2. Compare local `HEAD` to the upstream ref — equal means already up to date.
+2. Find the newest release **signed with a key from `release_signers`**, as that file is on the
+   device now. Others are logged as `Refusing release ...` and ignored. Older than what's installed
+   means already up to date.
 3. Otherwise, **check the new commit while recording continues**. It's unpacked in RAM, then:
    it must be a fast-forward that doesn't touch files edited on the device, every Python file
    must compile, and systemd must accept any changed service files. If `requirements.txt`
@@ -712,7 +717,7 @@ offline since the check just times out fast):
      version is started. This catches a crash while the program is loading (a bad import, say),
      not one that comes later.
    * **A commit that fails at this stage is tried only once,** so it can't keep interrupting
-     recordings. It's remembered in `/run/stereorec-update-failed` until you push a newer commit,
+     recordings. It's remembered in `/run/stereorec-update-failed` until you publish a newer release,
      delete that file, or reboot.
    * **The recorder is always started again**, even if stopping it timed out or a step crashed.
      A failed start is tried 3 times, then logged as `CRITICAL`.
@@ -768,6 +773,36 @@ git -C /opt/stereorec log -1 --oneline         # commit currently deployed
 sudo systemctl disable --now stereorec-update.timer
 sudo systemctl disable --now stereorec-update-button.service   # if the button was enabled
 ```
+
+### Signed releases
+The updater runs new code as root, so it installs only releases signed with a key whose public half is
+in `release_signers`. Someone who gets into the GitHub account can't make one. A release is a signed git
+tag such as `v1.2.0`, so this works the same with any other git server.
+
+**Once, on your own computer** (never on a camera):
+```bash
+python tools/make_release.py new-key main      # asks for a passphrase
+python tools/make_release.py new-key backup    # in case the first one is lost
+git add release_signers && git commit -m "Add the release keys"
+```
+The private keys are in `~/.ssh/stereorec_release_main` and `..._backup`. Move the backup key to a USB
+stick somewhere safe. **If both are lost, cameras can only be updated by hand.**
+
+**For every release,** commit, run the tests, then:
+```bash
+python tools/make_release.py 1.0.0             # asks for the passphrase, then shows the push command
+```
+
+* **The first time:** cameras with the older updater still install whatever is on `main`. That's how they
+  get this check, so add the keys *before* pushing it. A camera without keys refuses every update, and
+  then needs a `sudo git -C /opt/stereorec pull` by hand.
+* **Changing keys:** a new key works from the release *after* the one that adds it, because a camera
+  judges by the keys it has. Removing a key works the same way.
+* **If a key is stolen,** remove it from `release_signers` and release that, signed with the other key.
+* **Never move back:** a release has to build on the version that's installed. To undo one, `git revert`
+  it and release that.
+* **Not covered:** the packages that `pip` downloads when `requirements.txt` changes, and someone keeping
+  new releases from arriving.
 
 ### Diagnosing watchdog/crash restarts
 `stereorec.service` restarts on its own (`Restart=always`) after any non-clean stop, so a
@@ -1538,14 +1573,17 @@ python3 -m unittest discover -s tests     # recovery logic, against fake hardwar
   rather not touch the thresholds.
 
 ### 6. Auto-update (dev machines with ethernet only)
-* **Happy path:** push a trivial commit (e.g. a comment change) to the GitHub remote, then
+* **Happy path:** [release](#signed-releases) a trivial commit (e.g. a comment change), then
   `sudo systemctl start stereorec-update.service` for an immediate check (or wait for the
   timer). Expect: the LEDs turn the `led_update_color` cyan, `journalctl -u stereorec-update
   -f` shows the update found → service stopped → started → `Update applied successfully`, `stereorec` restarts into
   a new session, and `git -C /opt/stereorec log -1` shows the new commit.
-* **Rollback:** push a commit with a deliberate syntax error, trigger a check the same way.
+* **Signature:** push a tag that isn't signed (`git tag v99.0.0`, then push it) and trigger a check.
+  Expect: `Refusing release v99.0.0: it isn't signed`, and the recorder keeps running. Delete the tag again:
+  `git push origin :v99.0.0` and `git tag -d v99.0.0`.
+* **Rollback:** release a commit with a deliberate syntax error, trigger a check the same way.
   Expect: `py_compile failed`, then `recording was not interrupted`, and the recorder keeps
-  running the old commit. For the rollback itself, push a commit that compiles but can't start
+  running the old commit. For the rollback itself, release a commit that compiles but can't start
   (e.g. `import nonexistent` at the top of `stereorec/app.py`). Expect: `The new version doesn't
   start`, a rollback (`git -C /opt/stereorec log -1` shows the *old* commit), recording again on
   the old version, and `Not updating to ...` on later checks instead of another interruption.

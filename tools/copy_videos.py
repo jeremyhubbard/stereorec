@@ -21,7 +21,7 @@
   show-color off                    end that
   set-colors NAME=RED,GREEN,BLUE [...]
                                     save LED colors in config.json and use them right away
-  update                            install the newest version from GitHub now
+  update                            install the newest signed release now
   restart | off                     restart the Pi, or switch it off
   passwords                         the live view's network and passwords, as JSON
   logs                              what the camera logged, as JSON

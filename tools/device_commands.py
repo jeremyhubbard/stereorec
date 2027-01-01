@@ -105,7 +105,8 @@ def ready() -> dict:
     report = recording_switch.read_report()
     newer = None  # GitHub can't be reached
     if check_for_update.git_fetch():
-        here, newest = check_for_update.git_rev_parse("HEAD"), check_for_update.git_rev_parse("@{u}")
+        here = check_for_update.git_rev_parse("HEAD")
+        newest = check_for_update.newest_release(here) if here else None
         newer = here != newest if here and newest else None
     return {
         **version(),
@@ -169,9 +170,12 @@ def update() -> dict:
         raise Refused("Videos are being copied, or copying was just broken off. Try again in 5 minutes.")
     if not check_for_update.git_fetch():
         raise Refused("The camera can't reach GitHub. Is your router connected to the internet?")
-    old, newest = check_for_update.git_rev_parse("HEAD"), check_for_update.git_rev_parse("@{u}")
-    if not old or not newest:
+    old = check_for_update.git_rev_parse("HEAD")
+    if not old:
         raise Refused("The camera can't tell which version it has.")
+    newest = check_for_update.newest_release(old)
+    if not newest:
+        raise Refused("The newest version isn't signed with a key this camera trusts, so it wasn't installed.")
     if old == newest:
         return {"updated": False, **version()}
     _run("systemctl", "start", UPDATE_UNIT, timeout=_UPDATE_TIMEOUT_S)

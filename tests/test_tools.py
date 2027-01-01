@@ -15,10 +15,10 @@ import unittest
 from unittest import mock
 
 from tests import fakes  # noqa: F401  (must come before stereorec imports)
-from stereorec import tool_logs, util
+from stereorec import releases, tool_logs, util
 from stereorec.config import Config
 from tools import check_for_update as updater
-from tools import correct_aspect, hardware_test
+from tools import correct_aspect, hardware_test, make_release
 from tools import log_failure_report as failure_report
 from tools import test_frame_size as frame_size
 
@@ -38,6 +38,18 @@ TIMER_UNIT = "stereorec-update.timer"
 class UpdaterTest(unittest.TestCase):
     """Runs main() on a real clone of a real repo; only systemd, LEDs and pip are fake."""
 
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.key, cls.other_key = (os.path.join(tmp.name, name) for name in ("ours", "theirs"))
+        for key in (cls.key, cls.other_key):
+            command = ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", key]
+            subprocess.run(command, check=True, stdin=subprocess.DEVNULL, capture_output=True)
+
+    def signer(self, key):
+        return f'{releases.SIGNER} namespaces="git" {self.read(key + ".pub")}'
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -54,11 +66,13 @@ class UpdaterTest(unittest.TestCase):
             env[f"GIT_{role}_NAME"] = env[f"GIT_{role}_EMAIL"] = "test"
         self.start_patch(mock.patch.dict(os.environ, env))
 
+        self.released = 0
         self.git(self.origin, "init", "-q", "-b", "main")
         self.push(
             {
                 "stereorec/app.py": "VERSION = 1\n",
                 "requirements.txt": "a\n",
+                releases.SIGNERS_NAME: "# keys\n" + self.signer(self.key),
                 "systemd/" + RECORDER_UNIT: "unit v1\n",
                 "systemd/" + TIMER_UNIT: "timer v1\n",
                 "systemd/optional.service": "optional v1\n",
@@ -102,7 +116,17 @@ class UpdaterTest(unittest.TestCase):
         )
         return result.stdout.strip()
 
-    def push(self, files):
+    def push(self, files, key=None):
+        """A new release, signed with our key unless told otherwise."""
+        self.commit(files)
+        self.release(key or self.key)
+
+    def release(self, key):
+        self.released += 1
+        config = ("-c", "gpg.format=ssh", "-c", f"user.signingkey={key}")
+        self.git(self.origin, *config, "tag", "-s", "-m", "release", f"v1.{self.released}.0")
+
+    def commit(self, files):
         for path, content in files.items():
             self.write(os.path.join(self.origin, path), content)
         self.git(self.origin, "add", "-A")
@@ -155,6 +179,107 @@ class UpdaterTest(unittest.TestCase):
         self.run_updater()
         self.assertEqual(self.events[:2], ["pip", "stop"])
 
+    # -- only signed releases
+
+    def test_commit_without_a_release_is_ignored(self):
+        self.commit({"stereorec/app.py": "VERSION = 2\n"})
+        self.assertEqual(self.run_updater(), 0)
+        self.assertEqual(self.events, [])
+        self.assert_on(1)
+
+    def test_unsigned_releases(self):
+        self.commit({"stereorec/app.py": "VERSION = 2\n"})
+        self.git(self.origin, "tag", "v2.0.0")
+        self.git(self.origin, "tag", "-a", "-m", "not signed", "v2.0.1")
+        self.assert_recording_untouched()
+
+    def test_release_signed_with_another_key(self):
+        # Bringing that key along doesn't help.
+        files = {"stereorec/app.py": "VERSION = 2\n", releases.SIGNERS_NAME: self.signer(self.other_key)}
+        self.push(files, key=self.other_key)
+        self.assert_recording_untouched()
+
+    def test_no_keys_means_no_updates(self):
+        self.write(os.path.join(self.device, releases.SIGNERS_NAME), "# none\n")
+        self.push({"stereorec/app.py": "VERSION = 2\n"})
+        self.assert_recording_untouched()
+
+    def fake_tag(self, name, change):
+        """Publish the newest release again as ``name``, altered but with its signature."""
+        tag = subprocess.run(
+            ["git", "-C", self.origin, "cat-file", "tag", f"v1.{self.released}.0"], check=True, capture_output=True
+        ).stdout
+        made = subprocess.run(
+            ["git", "-C", self.origin, "hash-object", "-t", "tag", "-w", "--stdin"],
+            input=change(tag), check=True, capture_output=True, text=False,
+        ).stdout.decode().strip()
+        self.git(self.origin, "update-ref", f"refs/tags/{name}", made)
+
+    def test_signature_moved_to_another_commit(self):
+        old = self.git(self.origin, "rev-parse", "HEAD").encode()
+        self.commit({"stereorec/app.py": "VERSION = 2\n"})
+        new = self.git(self.origin, "rev-parse", "HEAD").encode()
+        self.fake_tag("v1.1.0", lambda tag: tag.replace(old, new))
+        self.assert_recording_untouched()
+
+    def test_release_under_another_name(self):
+        self.push({"stereorec/app.py": "VERSION = 2\n"})
+        self.fake_tag("v9.0.0", lambda tag: tag)
+        self.git(self.origin, "tag", "-d", "v1.2.0")
+        self.assert_recording_untouched()
+
+    def test_bad_release_does_not_hide_a_good_one(self):
+        self.push({"stereorec/app.py": "VERSION = 2\n"})
+        self.commit({"stereorec/app.py": "VERSION = 3\n"})
+        self.git(self.origin, "tag", "v9.0.0")
+        self.assertEqual(self.run_updater(), 0)
+        self.assert_on(2)
+
+    def test_never_goes_back_to_an_older_release(self):
+        self.push({"stereorec/app.py": "VERSION = 2\n"})
+        self.run_updater()
+        self.git(self.origin, "tag", "-d", "v1.2.0")
+        self.assertEqual(self.run_updater(), 0)
+        self.assertEqual(self.events, [])
+        self.assert_on(2)
+
+    def test_versions_are_compared_as_numbers(self):
+        self.released = 8
+        for version in (2, 3):  # v1.9.0 and v1.10.0
+            self.push({"stereorec/app.py": f"VERSION = {version}\n"})
+        self.run_updater()
+        self.assert_on(3)
+
+    def test_new_key_works_from_the_next_release_on(self):
+        both = self.signer(self.key) + self.signer(self.other_key)
+        self.push({releases.SIGNERS_NAME: both})
+        self.run_updater()
+        self.push({"stereorec/app.py": "VERSION = 2\n"}, key=self.other_key)
+        self.assertEqual(self.run_updater(), 0)
+        self.assert_on(2)
+
+    def test_make_release(self):
+        def make(version, key=self.key):
+            with mock.patch.object(make_release, "REPO_DIR", self.origin), contextlib.redirect_stdout(io.StringIO()):
+                make_release.release(version, key)
+
+        self.commit({"stereorec/app.py": "VERSION = 2\n"})
+        for version, key in (("1.1.0", self.key), ("2", self.key), ("2.0.0", self.other_key)):
+            with self.assertRaises(SystemExit):
+                make(version, key)
+        self.write(os.path.join(self.origin, "stereorec/app.py"), "VERSION = 3\n")
+        with self.assertRaises(SystemExit):  # not committed
+            make("2.0.0")
+        self.git(self.origin, "checkout", "-q", ".")
+        # A key that only this release brings: cameras don't have it yet.
+        self.commit({releases.SIGNERS_NAME: self.signer(self.key) + self.signer(self.other_key)})
+        with self.assertRaises(SystemExit):
+            make("2.0.0", self.other_key)
+        self.assertEqual(self.git(self.origin, "tag"), "v1.1.0")
+        make("2.0.0")
+        self.assertEqual(self.run_updater(), 0)
+        self.assert_on(2)
+
     # -- problems found while recording: never interrupt it, however often it's retried
 
     def assert_recording_untouched(self):
@@ -189,6 +314,7 @@ class UpdaterTest(unittest.TestCase):
 
     def test_rewritten_history(self):
         self.git(self.origin, "commit", "-q", "--amend", "-m", "rewritten")
+        self.release(self.key)
         self.assert_recording_untouched()
 
     def test_conflicting_local_edit(self):

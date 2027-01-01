@@ -1,0 +1,5 @@
+# The public keys that may sign releases. A camera installs only versions signed with one of these.
+# Add a key with: python tools/make_release.py new-key NAME. See "Signed releases" in README_pi4.md.
+# With no key here, cameras refuse every update.
+release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOaC0nZ4rRJOv4ybbKDABRYdAmiWc6SULWWLVJJbrhGi stereorec_release_main
+release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOsz85jKCZV9x/TeBSm1UO4iAt/2DIl/xwzLr5nJnox stereorec_release_backup

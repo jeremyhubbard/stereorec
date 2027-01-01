@@ -38,7 +38,8 @@ class DeviceTest(unittest.TestCase):
             mock.patch.object(recording_pause, "RUN_DIR", self.dir),
             mock.patch.object(device_commands.subprocess, "run", self.run_command),
             mock.patch.object(check_for_update, "git_fetch", lambda: True),
-            mock.patch.object(check_for_update, "git_rev_parse", lambda ref: self.head if ref == "HEAD" else self.newest),
+            mock.patch.object(check_for_update, "git_rev_parse", lambda ref: self.head),
+            mock.patch.object(check_for_update, "newest_release", lambda local: self.newest),
             mock.patch.object(Config, "load", lambda: Config(fallback_log_dir=self.dir, backup_usb_label="STEREOBAK")),
             mock.patch.object(device_commands, "list_usb_drives", lambda config: []),
             mock.patch.object(copy_videos, "drive_folders", lambda: {"sda1": self.dir}),
@@ -80,6 +81,8 @@ class DeviceTest(unittest.TestCase):
         self.assertIn("kept its old version. check_for_update: py_compile failed", said)
         with mock.patch.object(check_for_update, "git_fetch", lambda: False):
             self.assertIn("can't reach GitHub", self.ask("update")[2])
+        self.newest = None
+        self.assertIn("isn't signed", self.ask("update")[2])
         recording_pause.request(60)
         self.assertIn("being copied", self.ask("update")[2])
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check_for_update.py -- fetch/pull a newer commit and restart stereorec.
+"""check_for_update.py -- fetch a newer signed release and restart stereorec.
 
 Run as root (same as stereorec.service) by systemd/stereorec-update.timer (every
 few minutes) or on demand via `systemctl start stereorec-update.service` / the
@@ -7,13 +7,14 @@ optional GPIO button watcher (tools/update_button_watcher.py).
 
 Assumption this design leans on: Ethernet is only ever connected to this device
 during development, never during an unattended field recording -- so it's safe
-to treat "a newer commit exists" as "safe to stop recording, update, and
+to treat "a newer release exists" as "safe to stop recording, update, and
 restart" without any live in-process pause/resume. See README_pi4.md's
 "Auto-updating over Ethernet" section.
 
 Flow:
   1. git fetch (short timeout) -- offline/unreachable just means nothing to do.
-  2. Compare HEAD to the upstream ref; equal means already up to date (then only
+  2. Find the newest release signed with a key from release_signers. Anything else
+     is ignored. Already in HEAD means up to date (then only
      check that the installed service files are current, see sync_units()).
   3. While the recorder keeps recording: unpack the new commit in RAM and check
      it (see prepare_update()). If anything is wrong with it, stop here.
@@ -45,7 +46,7 @@ from typing import Dict, Optional, Set
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_DIR)
 
-from stereorec import recording_pause  # noqa: E402
+from stereorec import recording_pause, releases  # noqa: E402
 from stereorec.config import Config  # noqa: E402
 from stereorec.led_manager import LedManager  # noqa: E402
 from stereorec.tool_logs import copy_to_usb, setup_logging  # noqa: E402
@@ -62,6 +63,8 @@ UNIT_DIR = "/etc/systemd/system"
 # so a reboot allows one more try. Outside fallback_log_dir, which systemd may
 # delete when stereorec.service stops.
 FAILED_MARKER = "/run/stereorec-update-failed"
+# The release tags as fetched. Apart from the device's own tags, so those can't get in the way.
+RELEASE_REFS = "refs/stereorec/releases/"
 FETCH_TIMEOUT_S = 15
 START_ATTEMPTS = 3
 START_RETRY_DELAY_S = 5
@@ -125,8 +128,10 @@ def run_git(args, timeout: float):
 
 
 def git_fetch() -> bool:
+    """Get the releases. Nothing fetched is trusted until newest_release() has checked it."""
+    command = ["fetch", "--quiet", "--no-tags", "--prune", "origin", f"+refs/tags/v*:{RELEASE_REFS}v*"]
     try:
-        result = run_git(["fetch", "--quiet"], timeout=FETCH_TIMEOUT_S)
+        result = run_git(command, timeout=FETCH_TIMEOUT_S)
         return result.returncode == 0
     except (subprocess.SubprocessError, OSError) as exc:
         logger.debug("git fetch failed: %s", exc)
@@ -174,6 +179,43 @@ def git_roll_back(commit: str) -> bool:
         git_output(["reset", "--keep", commit]) is not None
         or git_output(["reset", "--hard", commit]) is not None
     )
+
+
+def newest_release(local: str) -> Optional[str]:
+    """The commit of the newest properly signed release, or ``local`` if that has it already.
+
+    None (logged) if there's nothing to install but a newer release had to be refused.
+    """
+    listing = git_output(["for-each-ref", "--format=%(refname)", RELEASE_REFS])
+    if listing is None:
+        return None
+    names = [ref[len(RELEASE_REFS):] for ref in listing.decode(errors="replace").split()]
+    names = sorted(filter(releases.version_number, names), key=releases.version_number, reverse=True)
+    # The keys this device has now, never those that come with the update.
+    signers = os.path.join(REPO_DIR, releases.SIGNERS_NAME)
+    refused = False
+    for name in names:
+        tag = git_output(["cat-file", "tag", RELEASE_REFS + name])
+        try:
+            if tag is None:
+                raise releases.Untrusted("it isn't signed")
+            commit = releases.signed_commit(name, tag, signers)
+        except releases.Untrusted as exc:
+            logger.error("Refusing release %s: %s", name, exc)
+            refused = True
+            continue
+        if git_has(local, commit):
+            break
+        return commit
+    return None if refused else local
+
+
+def git_has(newer: str, older: str) -> bool:
+    """Is ``older`` part of the history of ``newer``?"""
+    try:
+        return run_git(["merge-base", "--is-ancestor", older, newer], timeout=10).returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
 
 
 def unpack_commit(commit: str, dest: str) -> bool:
@@ -428,7 +470,7 @@ def prepare_update(local: str, remote: str) -> Optional[Dict[str, bytes]]:
     """
     _state.phase = "checking the new commit"
     if git_output(["merge-base", local, remote]) != local.encode() + b"\n":
-        logger.error("Local commits have diverged from upstream -- can't update to %s", remote[:8])
+        logger.error("The release doesn't build on this device's version -- can't update to %s", remote[:8])
         return None
     incoming = changed_files(local, remote)
     edited = changed_files("HEAD")
@@ -567,9 +609,13 @@ def main() -> int:
         return 0
 
     local = git_rev_parse("HEAD")
-    remote = git_rev_parse("@{u}")
-    if not local or not remote:
-        logger.warning("Could not determine local/upstream commit -- skipping")
+    if not local:
+        logger.warning("Could not determine the installed version -- skipping")
+        flush_log_to_usb(config)
+        return 1
+    remote = newest_release(local)
+    if not remote:
+        logger.error("No release to install that's signed with a trusted key -- keeping %s", local[:8])
         flush_log_to_usb(config)
         return 1
 
@@ -581,7 +627,7 @@ def main() -> int:
 
     if failed_before(remote):
         logger.warning(
-            "Not updating to %s: it failed earlier and was rolled back. Push a fix, or "
+            "Not updating to %s: it failed earlier and was rolled back. Release a fix, or "
             "delete %s to try it again",
             remote[:8],
             FAILED_MARKER,
